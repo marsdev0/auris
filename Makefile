@@ -42,6 +42,9 @@ run-gateway:
 test-java:
 	cd server && ./mvnw test
 
+test-engine:
+	uv run pytest tests/engine -q
+
 build-java:
 	cd server && ./mvnw -q verify
 

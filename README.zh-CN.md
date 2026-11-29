@@ -62,6 +62,8 @@ make run-frontend                                          # :5173 前端
 # 4. 打开 http://localhost:5173 —— 注册账号，贴一个 B 站视频链接，发起配音任务
 ```
 
+> **链路追踪**：engine 为每个配音任务上报一条 Langfuse trace（stage 时间线、LLM token、逐段 ASR、对齐指标），按 `task_id` 可查。在 `.env` 里配 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL`（自托管地址），见 `.env.example`。只外发文本与元数据（不含 API key、音视频字节、完整源 URL）。engine 单测：`make test-engine`。
+
 > 使用 AI 编码助手（pi / Claude Code 等）？仓库内置 `.agents/skills/auris-dev` 开发环境编排 skill——对 agent 说「启动 auris」即可一键起全套（含健康判定与故障处置）。
 
 ## License

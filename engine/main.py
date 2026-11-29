@@ -22,12 +22,12 @@ from engine.dubbing.router import router as dub_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info(f"{APP.NAME} v{APP.VERSION} 启动中...")
-    logger.info(f"服务地址: http://{APP.HOST}:{APP.PORT}")
+    logger.info(f"{APP.NAME} v{APP.VERSION} starting...")
+    logger.info(f"service at: http://{APP.HOST}:{APP.PORT}")
 
     from engine.asr.service import get_asr_service
     svc = get_asr_service()
-    logger.info(f"已注册 ASR provider: {svc.registry.names()}")
+    logger.info(f"registered ASR providers: {svc.registry.names()}")
 
     from engine.asr.vad import get_vad_engine
     get_vad_engine()  # 预热 VAD(分段与流式共用单例)
@@ -43,12 +43,17 @@ async def lifespan(app: FastAPI):
 
     from engine.dubbing import tasks as dub_tasks
     dub_cleanup = asyncio.create_task(dub_tasks.cleanup_expired())
+
+    from engine.telemetry import tracing
+    # tracing:启动检查,失败只告警不拦启动;放在 resume_pending 之前——续跑任务一上来就会上报
+    await tracing.init()
     await dub_tasks.resume_pending()
 
     yield
     cleanup_task.cancel()
     dub_cleanup.cancel()
-    logger.info("服务正在关闭...")
+    await tracing.shutdown()
+    logger.info("service shutting down...")
 
 
 app = FastAPI(

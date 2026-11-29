@@ -62,6 +62,8 @@ make run-frontend                                          # :5173 web
 # 4. Open http://localhost:5173 — register, paste a Bilibili video link, submit a dubbing task
 ```
 
+> **Tracing**: the engine reports one Langfuse trace per dubbing task (stage timeline, LLM token usage, per-segment ASR, alignment scores), keyed by `task_id`. Set `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` (self-hosted) in `.env` — see `.env.example`. Only text and metadata leave the process (no API keys, media bytes or source URLs). Engine tests: `make test-engine`.
+
 > Using an AI coding agent (pi / Claude Code / etc.)? The repo ships an `.agents/skills/auris-dev` orchestration skill — just tell your agent "start auris" to bring up the full stack (with health checks and failure handling).
 
 ## License
