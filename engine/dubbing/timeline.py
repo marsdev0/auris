@@ -75,6 +75,29 @@ def resplit(zh: list[Seg]) -> list[Seg]:
     return out
 
 
+def window_fit_ratio(segs: list[Seg]) -> float:
+    """L1 窗口契合率(tracing score,估算口径):译文估算时长 ≤ 窗口 + 借时的 Seg 占比。
+    判据与 resplit 的"不切"分支同一条(estimate(text) <= win + TOL);空集视为 1.0。"""
+    if not segs:
+        return 1.0
+    fit = sum(1 for s in segs if estimate(s.text) <= (s.end - s.start) + DUB.TOL)
+    return round(fit / len(segs), 3)
+
+
+def align_stats(speed_log: list[dict], n_units: int) -> dict:
+    """对齐领域指标(tracing score,真实口径),从 align_all 的 speed_log 算:
+    zero_speed_ratio = 未变速(speed ≤ 1.0)的 chunk 所含单元数 ÷ 单元总数;
+    speed_max = 最大变速;trimmed_chunks = 触发尾部截断(over > 0.05)的 chunk 数"""
+    if n_units <= 0:
+        return {"zero_speed_ratio": 1.0, "speed_max": 1.0, "trimmed_chunks": 0}
+    zero_units = sum(len(c["chunk"]) for c in speed_log if c["speed"] <= 1.0)
+    return {
+        "zero_speed_ratio": round(zero_units / n_units, 3),
+        "speed_max": max((c["speed"] for c in speed_log), default=1.0),
+        "trimmed_chunks": sum(1 for c in speed_log if c["over"] > 0.05),
+    }
+
+
 def clean_for_tts(text: str) -> str:
     """Text cleanup before TTS.
     _TTS_STRIP regex: drop parenthetical remarks,

@@ -43,11 +43,16 @@ async def lifespan(app: FastAPI):
 
     from engine.dubbing import tasks as dub_tasks
     dub_cleanup = asyncio.create_task(dub_tasks.cleanup_expired())
+
+    from engine.telemetry import tracing
+    # tracing:启动检查,失败只告警不拦启动;放在 resume_pending 之前——续跑任务一上来就会上报
+    await tracing.init()
     await dub_tasks.resume_pending()
 
     yield
     cleanup_task.cancel()
     dub_cleanup.cancel()
+    await tracing.shutdown()
     logger.info("service shutting down...")
 
 

@@ -31,6 +31,7 @@ from engine.asr.audio import pcm_to_wav
 from engine.asr.long_audio.segmenter import Seg
 from engine.asr.provider import AsrProvider
 from engine.config import ASR
+from engine.telemetry.tracing import traced_generation, get_client
 
 
 @dataclass
@@ -67,6 +68,7 @@ class Scheduler:
             *(self._transcribe_one(seg, provider, on_done, task_id) for seg in segs)
         )
 
+    @traced_generation("asr.seg")
     async def _transcribe_one(
         self,
         seg: Seg,
@@ -74,6 +76,12 @@ class Scheduler:
         on_done: OnSegDone | None,
         task_id: str | None,
     ) -> SegmentResult:
+        # tracing:traced_generation 建在取闸门之前——时长里包含排队;没有活动任务(纯转写路径)时整段不被包装
+        lf = get_client()
+        lf.update_current_generation(
+            name=f"asr.seg#{seg.index}", model=provider.name,
+            input={"start_s": round(seg.start / ASR.SAMPLE_RATE, 3),
+                   "end_s": round(seg.end / ASR.SAMPLE_RATE, 3)})
         # 闸门持有期间恰是一次推理(重试间也持有,防失败热旋打满引擎)
         try:
             async with gate.segment_lease(task_id):
@@ -85,16 +93,17 @@ class Scheduler:
                         # 与流式路径 stream_handler._transcribe 同一条路)
                         res = await asyncio.wait_for(
                             provider.transcribe(pcm_to_wav(seg.pcm)),
-                            timeout=ASR.SEG_TIMEOUT_S,
-                        )
+                            timeout=ASR.SEG_TIMEOUT_S)
                         latency = (asyncio.get_running_loop().time() - t0) * 1000
                         await self._notify(on_done, seg.index, True)
+                        lf.update_current_generation(  # tracing:成功
+                            output={"text": res.text.strip(), "sentences": len(res.segments)},
+                            metadata={"attempts": attempt, "latency_ms": round(latency)})
                         return SegmentResult(
                             index=seg.index, start=seg.start, end=seg.end,
                             text=res.text.strip(), ok=True, latency_ms=latency,
                             seg_detail=[(s.start, s.end, s.text) for s in res.segments]
-                            if res.segments else [],
-                        )
+                            if res.segments else [])
                     except Exception as e:  # 含 TimeoutError;段级隔离,不冒泡
                         last_err = e
                         logger.warning(
@@ -109,19 +118,22 @@ class Scheduler:
                 latency = (asyncio.get_running_loop().time() - t0) * 1000
                 logger.error(f"seg#{seg.index} retries exhausted, marked failed: {last_err}")
                 await self._notify(on_done, seg.index, False)
+                lf.update_current_generation(  # tracing:重试耗尽
+                    output={"text": ""}, level="ERROR", status_message=str(last_err),
+                    metadata={"attempts": ASR.SEG_RETRY, "latency_ms": round(latency)})
                 return SegmentResult(
                     index=seg.index, start=seg.start, end=seg.end,
-                    text="", ok=False, latency_ms=latency,
-                )
+                    text="", ok=False, latency_ms=latency)
         except gate.QueueFullError:
             # 闸门获取处单独接:段级隔离兑底,任务不失败;不进重试
             # (队列满是过载信号,重试只会加剧,且此时未持闸门)
             logger.error(f"seg#{seg.index} rejected by gate (queue full): overload signal")
             await self._notify(on_done, seg.index, False)
+            lf.update_current_generation(  # tracing:闸门拒绝
+                output={"text": ""}, level="ERROR", status_message="rejected by gate (queue full)")
             return SegmentResult(
                 index=seg.index, start=seg.start, end=seg.end,
-                text="", ok=False, latency_ms=0.0,
-            )
+                text="", ok=False, latency_ms=0.0)
 
     @staticmethod
     async def _notify(on_done: OnSegDone | None, index: int, ok: bool) -> None:

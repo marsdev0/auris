@@ -16,6 +16,7 @@ from loguru import logger
 from engine.dubbing.timeline import target_chars
 from engine.dubbing.types import Seg
 from engine.llm.client import get_llm_client, LlmEndpoint
+from engine.telemetry.tracing import get_client
 
 _CJK_RATIO = 0.30  # CJK ratio threshold: above → Chinese source, skip translation
 _BATCH_CHAR_LIMIT = 3000  # batching char cap: 300 segments ≈ 10 batches, segments within a batch contextualize each other
@@ -165,21 +166,23 @@ def _parse_translations(raw: str, batch: list[tuple[int, str]]) -> list[tuple[in
 
 
 async def _translate_batch(batch: list[tuple[int, str]],
-                           endpoint: LlmEndpoint | None = None) -> list[tuple[int, str]]:
+                           endpoint: LlmEndpoint | None = None,
+                           trace_name: str = "llm.translate.batch") -> list[tuple[int, str]]:
     """Single batch: prompt -> llm_chat(json_mode) -> parse & backfill. Batch failure raises (degraded upstream).
 
     单批:prompt → llm_chat(json_mode) → 解析回填。批失败抛错(上游降级)。
     """
     raw = await get_llm_client().llm_chat(_build_messages(batch),
-                                          temperature=0.1, json_mode=True, endpoint=endpoint)
-    logger.debug(f"batch raw output preview: {raw[:120]!r}")
+                                          temperature=0.1, json_mode=True, endpoint=endpoint,
+                                          trace_name=trace_name)
     pairs = _parse_translations(raw, batch)
     if all(not t for _, t in pairs):
         raise ValueError("batch translations all empty (index misalignment)")
     return pairs
 
 
-async def _translate_single(idx: int, text: str, endpoint: LlmEndpoint | None = None) -> tuple[int, str]:
+async def _translate_single(idx: int, text: str, endpoint: LlmEndpoint | None = None, *,
+                            trace_name: str = "llm.translate.single") -> tuple[int, str]:
     """Degraded path: direct single-segment translation (no numbered protocol).
 
     llm_chat already has 3 exponential-backoff retries built in; another layer here would mean 9 calls —
@@ -194,7 +197,9 @@ async def _translate_single(idx: int, text: str, endpoint: LlmEndpoint | None = 
         {"role": "system", "content": _SINGLE_SYSTEM_PROMPT},
         {"role": "user", "content": text},
     ]
-    raw = await get_llm_client().llm_chat(msgs, temperature=0.1, endpoint=endpoint)
+    raw = await get_llm_client().llm_chat(msgs, temperature=0.1, endpoint=endpoint,
+                                          trace_name=trace_name,  # tracing:降级单次带 degraded
+                                          trace_meta={"degraded": True})
     return idx, raw.strip()
 
 
@@ -205,12 +210,17 @@ async def translate_segs(segs: list[Seg], *, endpoint: LlmEndpoint | None = None
     the only differences are the per-item "window Ns|target ≤M chars" prompt and window backfill on output.
     """
     units = [s.text for s in segs]
+    lf = get_client()
     if _is_mostly_cjk(units):
         logger.info(f"skip translation: CJK source passthrough ({len(segs)} segs)")
+        lf.update_current_span(metadata={"cjk_passthrough": True})
         return segs
 
     batches = _make_batches(units)
+    lf.update_current_span(metadata={"segs": len(segs), "batches": len(batches),  # tracing:聚批之后
+                                     "chars": sum(len(t) for t in units)})
     results: dict[int, str] = {}
+    batches_failed = 0
     for bi, batch in enumerate(batches):
         items = [f"{i}| {text} |窗口{segs[i].end - segs[i].start:.1f}s|"
                  f"目标≤{target_chars(segs[i].end - segs[i].start)}字"
@@ -218,17 +228,22 @@ async def translate_segs(segs: list[Seg], *, endpoint: LlmEndpoint | None = None
         span = f"{batch[0][0]}~{batch[-1][0]}"
         logger.info(f"batch {bi + 1}/{len(batches)} start: segs {span}, window-constrained")
         try:
-            results.update(await _translate_batch_seg(items, batch, endpoint))
+            results.update(await _translate_batch_seg(
+                items, batch, endpoint, trace_name=f"llm.translate.batch#{bi + 1}"))  # tracing:批命名
             logger.info(f"batch {bi + 1}/{len(batches)} done ({len(batch)} segs, windowed)")
         except Exception as e:
             logger.warning(f"batch {bi + 1}/{len(batches)} failed ({e}), degrade to per-seg")
+            batches_failed += 1  # tracing
             for i, text in batch:
                 logger.info(f"seg {i} single translate (degraded): {text[:40]!r}")
                 try:
-                    _, t = await _translate_single(i, text, endpoint)
+                    _, t = await _translate_single(i, text, endpoint,
+                                                   trace_name=f"llm.translate.single#{i}")  # tracing:降级单次
                 except Exception as se:
                     raise RuntimeError(f"seg {i} failed (still failing after batch degrade): {se}") from se
                 results[i] = t
+    if batches_failed:
+        lf.update_current_span(metadata={"batches_failed": batches_failed})  # tracing
     if len(results) != len(segs):
         raise RuntimeError(f"translation backfill count mismatch: {len(results)}/{len(segs)}")
     return [Seg(text=results[i], start=segs[i].start, end=segs[i].end)
@@ -236,15 +251,16 @@ async def translate_segs(segs: list[Seg], *, endpoint: LlmEndpoint | None = None
 
 
 async def _translate_batch_seg(items: list[str], batch: list[tuple[int, str]],
-                               endpoint: LlmEndpoint | None = None) -> list[tuple[int, str]]:
+                               endpoint: LlmEndpoint | None = None, *,
+                               trace_name: str = "llm.translate.batch") -> list[tuple[int, str]]:
     """Seg-variant single batch: windowed prompt -> llm_chat(json_mode) -> parse & backfill (reuses the shared parse chain).
     """
     msgs = [
         {"role": "system", "content": _SYSTEM_PROMPT_SEG},
-        {"role": "user", "content": json.dumps(items, ensure_ascii=False)}, # 非ASCII字符原样输出，即中文原样保留
+        {"role": "user", "content": json.dumps(items, ensure_ascii=False)},  # 非ASCII字符原样输出，即中文原样保留
     ]
-    raw = await get_llm_client().llm_chat(msgs, temperature=0.1, json_mode=True, endpoint=endpoint)
-    logger.debug(f"batch raw output preview: {raw[:120]!r}")
+    raw = await get_llm_client().llm_chat(msgs, temperature=0.1, json_mode=True, endpoint=endpoint,
+                                          trace_name=trace_name)
     pairs = _parse_translations(raw, batch)
     if all(not t for _, t in pairs):
         raise ValueError("batch translations all empty (index misalignment)")
@@ -262,27 +278,37 @@ async def translate(units: list[str], *, endpoint: LlmEndpoint | None = None) ->
     """
     if _is_mostly_cjk(units):
         logger.info(f"skip translation: CJK source passthrough ({len(units)} segs)")
+        get_client().update_current_span(metadata={"cjk_passthrough": True})  # tracing
         return units
 
     batches = _make_batches(units)
     logger.info(f"translation start: {len(units)} segs -> {len(batches)} batches (limit {_BATCH_CHAR_LIMIT} chars)")
+    lf = get_client()
+    lf.update_current_span(metadata={"segs": len(units), "batches": len(batches),  # tracing
+                                     "chars": sum(len(t) for t in units)})
     results: dict[int, str] = {}
+    batches_failed = 0
     for bi, batch in enumerate(batches):
         span = f"{batch[0][0]}~{batch[-1][0]}"
         logger.info(f"batch {bi + 1}/{len(batches)} start: segs {span}, "
                     f"{sum(len(t) for _, t in batch)} chars")
         try:
-            results.update(await _translate_batch(batch, endpoint))
+            results.update(await _translate_batch(batch, endpoint,
+                                                  trace_name=f"llm.translate.batch#{bi + 1}"))  # tracing:批命名
             logger.info(f"batch {bi + 1}/{len(batches)} done ({len(batch)} segs)")
         except Exception as e:
             logger.warning(f"batch {bi + 1}/{len(batches)} failed ({e}), degrade to per-seg")
+            batches_failed += 1  # tracing
             for i, text in batch:
                 logger.info(f"seg {i} single translate (degraded): {text[:40]!r}")
                 try:
-                    _, t = await _translate_single(i, text, endpoint)
+                    _, t = await _translate_single(i, text, endpoint,
+                                                   trace_name=f"llm.translate.single#{i}")  # tracing:降级单次
                 except Exception as se:
                     raise RuntimeError(f"seg {i} failed (still failing after batch degrade): {se}") from se
                 results[i] = t
+    if batches_failed:
+        lf.update_current_span(metadata={"batches_failed": batches_failed})  # tracing
     if len(results) != len(units):
         raise RuntimeError(f"translation backfill count mismatch: {len(results)}/{len(units)}")
     return [results[i] for i in range(len(units))]
