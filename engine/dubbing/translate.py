@@ -17,6 +17,7 @@ from engine.dubbing.timeline import target_chars
 from engine.dubbing.types import Seg
 from engine.llm.client import get_llm_client, LlmEndpoint
 from engine.telemetry.tracing import get_client
+from engine.dubbing import prompts as prm
 
 _CJK_RATIO = 0.30  # CJK ratio threshold: above → Chinese source, skip translation
 _BATCH_CHAR_LIMIT = 3000  # batching char cap: 300 segments ≈ 10 batches, segments within a batch contextualize each other
@@ -86,14 +87,14 @@ def _make_batches(units: list[str]) -> list[list[tuple[int, str]]]:
     return batches
 
 
-def _build_messages(batch: list[tuple[int, str]]) -> list[dict]:
+def _build_messages(batch: list[tuple[int, str]], system: str = _SYSTEM_PROMPT) -> list[dict]:
     """Prompt construction (skeleton, first round, iterate during integration).
 
     prompt 构造(骨架,首轮,联调中迭代)。
     """
     items = [f"{i}| {text}" for i, text in batch]
     return [
-        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(items, ensure_ascii=False)},
     ]
 
@@ -167,12 +168,13 @@ def _parse_translations(raw: str, batch: list[tuple[int, str]]) -> list[tuple[in
 
 async def _translate_batch(batch: list[tuple[int, str]],
                            endpoint: LlmEndpoint | None = None,
-                           trace_name: str = "llm.translate.batch") -> list[tuple[int, str]]:
+                           trace_name: str = "llm.translate.batch",
+                           system: str = _SYSTEM_PROMPT) -> list[tuple[int, str]]:
     """Single batch: prompt -> llm_chat(json_mode) -> parse & backfill. Batch failure raises (degraded upstream).
 
     单批:prompt → llm_chat(json_mode) → 解析回填。批失败抛错(上游降级)。
     """
-    raw = await get_llm_client().llm_chat(_build_messages(batch),
+    raw = await get_llm_client().llm_chat(_build_messages(batch, system),
                                           temperature=0.1, json_mode=True, endpoint=endpoint,
                                           trace_name=trace_name)
     pairs = _parse_translations(raw, batch)
@@ -182,7 +184,8 @@ async def _translate_batch(batch: list[tuple[int, str]],
 
 
 async def _translate_single(idx: int, text: str, endpoint: LlmEndpoint | None = None, *,
-                            trace_name: str = "llm.translate.single") -> tuple[int, str]:
+                            trace_name: str = "llm.translate.single",
+                            system: str = _SINGLE_SYSTEM_PROMPT) -> tuple[int, str]:
     """Degraded path: direct single-segment translation (no numbered protocol).
 
     llm_chat already has 3 exponential-backoff retries built in; another layer here would mean 9 calls —
@@ -194,7 +197,7 @@ async def _translate_single(idx: int, text: str, endpoint: LlmEndpoint | None = 
     if not text.strip():
         return idx, ""
     msgs = [
-        {"role": "system", "content": _SINGLE_SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": text},
     ]
     raw = await get_llm_client().llm_chat(msgs, temperature=0.1, endpoint=endpoint,
@@ -216,9 +219,14 @@ async def translate_segs(segs: list[Seg], *, endpoint: LlmEndpoint | None = None
         lf.update_current_span(metadata={"cjk_passthrough": True})
         return segs
 
+    # 一个任务只 resolve 一次
+    sp_batch = await prm.resolve(prm.PROMPT_VIDEO_BATCH, _SYSTEM_PROMPT_SEG)
+    sp_single = await prm.resolve(prm.PROMPT_SINGLE, _SINGLE_SYSTEM_PROMPT)
     batches = _make_batches(units)
-    lf.update_current_span(metadata={"segs": len(segs), "batches": len(batches),  # tracing:聚批之后
-                                     "chars": sum(len(t) for t in units)})
+    lf.update_current_span(metadata={"segs": len(segs),
+                                     "batches": len(batches),  # tracing:聚批之后
+                                     "chars": sum(len(t) for t in units),
+                                     "prompt": prm.ref(prm.PROMPT_VIDEO_BATCH, sp_batch)})
     results: dict[int, str] = {}
     batches_failed = 0
     for bi, batch in enumerate(batches):
@@ -228,8 +236,10 @@ async def translate_segs(segs: list[Seg], *, endpoint: LlmEndpoint | None = None
         span = f"{batch[0][0]}~{batch[-1][0]}"
         logger.info(f"batch {bi + 1}/{len(batches)} start: segs {span}, window-constrained")
         try:
-            results.update(await _translate_batch_seg(
-                items, batch, endpoint, trace_name=f"llm.translate.batch#{bi + 1}"))  # tracing:批命名
+            with prm.link(sp_batch):
+                results.update(await _translate_batch_seg(items, batch, endpoint,
+                                                          trace_name=f"llm.translate.batch#{bi + 1}",
+                                                          system=sp_batch.text))
             logger.info(f"batch {bi + 1}/{len(batches)} done ({len(batch)} segs, windowed)")
         except Exception as e:
             logger.warning(f"batch {bi + 1}/{len(batches)} failed ({e}), degrade to per-seg")
@@ -237,8 +247,10 @@ async def translate_segs(segs: list[Seg], *, endpoint: LlmEndpoint | None = None
             for i, text in batch:
                 logger.info(f"seg {i} single translate (degraded): {text[:40]!r}")
                 try:
-                    _, t = await _translate_single(i, text, endpoint,
-                                                   trace_name=f"llm.translate.single#{i}")  # tracing:降级单次
+                    with prm.link(sp_single):
+                        _, t = await _translate_single(i, text, endpoint,
+                                                       trace_name=f"llm.translate.single#{i}",
+                                                       system=sp_single.text)  # tracing:降级单次
                 except Exception as se:
                     raise RuntimeError(f"seg {i} failed (still failing after batch degrade): {se}") from se
                 results[i] = t
@@ -252,11 +264,12 @@ async def translate_segs(segs: list[Seg], *, endpoint: LlmEndpoint | None = None
 
 async def _translate_batch_seg(items: list[str], batch: list[tuple[int, str]],
                                endpoint: LlmEndpoint | None = None, *,
-                               trace_name: str = "llm.translate.batch") -> list[tuple[int, str]]:
+                               trace_name: str = "llm.translate.batch",
+                               system: str = _SYSTEM_PROMPT_SEG) -> list[tuple[int, str]]:
     """Seg-variant single batch: windowed prompt -> llm_chat(json_mode) -> parse & backfill (reuses the shared parse chain).
     """
     msgs = [
-        {"role": "system", "content": _SYSTEM_PROMPT_SEG},
+        {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(items, ensure_ascii=False)},  # 非ASCII字符原样输出，即中文原样保留
     ]
     raw = await get_llm_client().llm_chat(msgs, temperature=0.1, json_mode=True, endpoint=endpoint,
@@ -281,11 +294,15 @@ async def translate(units: list[str], *, endpoint: LlmEndpoint | None = None) ->
         get_client().update_current_span(metadata={"cjk_passthrough": True})  # tracing
         return units
 
+    # 一个任务只 resolve 一次（批 + 降级单段）；放 CJK 判断之后，直通不取
+    sp_batch = await prm.resolve(prm.PROMPT_AUDIO_BATCH, _SYSTEM_PROMPT)
+    sp_single = await prm.resolve(prm.PROMPT_SINGLE, _SINGLE_SYSTEM_PROMPT)
     batches = _make_batches(units)
     logger.info(f"translation start: {len(units)} segs -> {len(batches)} batches (limit {_BATCH_CHAR_LIMIT} chars)")
     lf = get_client()
     lf.update_current_span(metadata={"segs": len(units), "batches": len(batches),  # tracing
-                                     "chars": sum(len(t) for t in units)})
+                                     "chars": sum(len(t) for t in units),
+                                     "prompt": prm.ref(prm.PROMPT_AUDIO_BATCH, sp_batch)})
     results: dict[int, str] = {}
     batches_failed = 0
     for bi, batch in enumerate(batches):
@@ -293,8 +310,10 @@ async def translate(units: list[str], *, endpoint: LlmEndpoint | None = None) ->
         logger.info(f"batch {bi + 1}/{len(batches)} start: segs {span}, "
                     f"{sum(len(t) for _, t in batch)} chars")
         try:
-            results.update(await _translate_batch(batch, endpoint,
-                                                  trace_name=f"llm.translate.batch#{bi + 1}"))  # tracing:批命名
+            with prm.link(sp_batch):
+                results.update(await _translate_batch(batch, endpoint,
+                                                      trace_name=f"llm.translate.batch#{bi + 1}",
+                                                      system=sp_batch.text))  # tracing:批命名
             logger.info(f"batch {bi + 1}/{len(batches)} done ({len(batch)} segs)")
         except Exception as e:
             logger.warning(f"batch {bi + 1}/{len(batches)} failed ({e}), degrade to per-seg")
@@ -302,8 +321,10 @@ async def translate(units: list[str], *, endpoint: LlmEndpoint | None = None) ->
             for i, text in batch:
                 logger.info(f"seg {i} single translate (degraded): {text[:40]!r}")
                 try:
-                    _, t = await _translate_single(i, text, endpoint,
-                                                   trace_name=f"llm.translate.single#{i}")  # tracing:降级单次
+                    with prm.link(sp_single):
+                        _, t = await _translate_single(i, text, endpoint,
+                                                       trace_name=f"llm.translate.single#{i}",
+                                                       system=sp_single.text)  # tracing:降级单次
                 except Exception as se:
                     raise RuntimeError(f"seg {i} failed (still failing after batch degrade): {se}") from se
                 results[i] = t

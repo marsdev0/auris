@@ -27,7 +27,6 @@ frontend/dist/
 
 docs/
 .claude/
-scripts/
 docker/
 logs/
 server/sql/
