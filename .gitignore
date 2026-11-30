@@ -27,7 +27,8 @@ frontend/dist/
 
 docs/
 .claude/
-scripts/
+# 维护者本机指令(含机器相关路径),不进 git
+.pi/APPEND_SYSTEM.md
 docker/
 logs/
 server/sql/

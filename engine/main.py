@@ -47,11 +47,18 @@ async def lifespan(app: FastAPI):
     from engine.telemetry import tracing
     # tracing:启动检查,失败只告警不拦启动;放在 resume_pending 之前——续跑任务一上来就会上报
     await tracing.init()
+
+    from engine.dubbing import prompts as prm
+    # prompt 缓存保温:每 30s 替任务触发 SDK 的过期刷新,改完 prompt 等 ≤90s 跑一个任务就是新版
+    prompt_warm = asyncio.create_task(prm.keep_warm(
+        [prm.PROMPT_AUDIO_BATCH, prm.PROMPT_SINGLE, prm.PROMPT_VIDEO_BATCH]))
+
     await dub_tasks.resume_pending()
 
     yield
     cleanup_task.cancel()
     dub_cleanup.cancel()
+    prompt_warm.cancel()
     await tracing.shutdown()
     logger.info("service shutting down...")
 
