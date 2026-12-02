@@ -60,4 +60,7 @@ public class DubbingTaskDO {
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;
+
+    /** engine 回调凭据(capability URL):提交时随机生成,只随 callback_url 给 engine 一次;查无即 404 */
+    private String callbackToken;
 }

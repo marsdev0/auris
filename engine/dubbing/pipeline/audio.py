@@ -32,7 +32,7 @@ from engine.dubbing.pipeline.common import (
 )
 
 
-async def _run(task_id: str, url: str, start_stage: Stage = Stage.DOWNLOAD, byok: ByokContext | None = None) -> None:
+async def run_audio(task_id: str, url: str, start_stage: Stage = Stage.DOWNLOAD, byok: ByokContext | None = None) -> None:
     resumed = ckp.load_checkpoint(task_id) is not None
     active_task.set(task_id)  # tracing:供 traced_generation 短路
     try:

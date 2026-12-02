@@ -15,13 +15,14 @@ _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 class SubmitReq(BaseModel):
     url: str
     byok: ByokContext | None = None
+    callback_url: str | None = None
 
 
 @router.post("/task", status_code=202)
 async def submit(req: SubmitReq):
     if not req.url.strip():
         return {"code": 1, "message": "url 不能为空", "data": None}
-    task_id = await tasks.submit(req.url, byok=req.byok)
+    task_id = await tasks.submit(req.url, byok=req.byok, callback_url=req.callback_url)
     return {"code": 0, "message": "success", "data": {"task_id": task_id}}
 
 

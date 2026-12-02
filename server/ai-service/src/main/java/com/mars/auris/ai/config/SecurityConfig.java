@@ -31,7 +31,9 @@ public class SecurityConfig {
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http.csrf(AbstractHttpConfigurer::disable)           // SPA frontend, CSRF not needed
                 .sessionManagement(sm -> sm.sessionCreationPolicy(STATELESS))   // stateless, no session
-                .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/internal/**").permitAll()
+                        .anyRequest().authenticated())
                 // jwtAuthFilter runs after username/password authentication
                 .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
                 .exceptionHandling(ex -> ex.authenticationEntryPoint(new RestAuthenticationEntryPoint()));

@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.mars.auris.ai.byok.model.DubbingGrant;
 import com.mars.auris.ai.byok.service.ByokService;
+import com.mars.auris.ai.dubbing.config.DubbingProperties;
 import com.mars.auris.ai.dubbing.entity.DubbingTaskDO;
 import com.mars.auris.ai.dubbing.enums.DubbingKind;
 import com.mars.auris.ai.dubbing.enums.DubbingTaskStatus;
@@ -22,6 +23,7 @@ import com.mars.auris.ai.transcribe.model.PageResp;
 import com.mars.auris.ai.transcribe.model.SubmitTaskResp;
 import com.mars.auris.common.error.AurisException;
 import com.mars.auris.common.error.CommonErrorCode;
+import com.mars.auris.common.utils.UTools;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -31,6 +33,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.util.DigestUtils;
+import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
@@ -39,6 +42,8 @@ import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignReques
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -90,6 +95,9 @@ public class DubbingService {
     @Autowired
     private ByokService byokService;
 
+    @Autowired
+    private DubbingProperties dubbingProperties;
+
     public SubmitTaskResp submitUrl(Long userId, String url) {
         DubbingGrant grant = byokService.resolveForDubbing(userId);
 
@@ -105,6 +113,8 @@ public class DubbingService {
         task.setStageIndex(0);
         task.setStageTotal(kind.getStageTotal());
         task.setConfigSnapshot(grant.getSnapshot());
+        task.setCallbackToken(UTools.randomUUID());
+
         try {
             // Idempotency by unique-key fallback, no check-then-insert (concurrency window): one row per user+url for life
             mapper.insert(task);
@@ -124,6 +134,8 @@ public class DubbingService {
             Map<String, Object> body = new HashMap<>();
             body.put("url", url);
             body.put("byok", grant.getEngineByok());
+            body.put("callback_url", dubbingProperties.getCallbackUrl() + "/internal/dubbing/event?token=" + task.getCallbackToken());
+
             EngineResp<JsonNode> result = callEngine(() -> engineSubmit.post()
                     .uri(URL_DUB_SUBMIT)
                     .contentType(MediaType.APPLICATION_JSON)
@@ -158,13 +170,14 @@ public class DubbingService {
             return to(task);
         }
 
-        EngineResp<DubTaskDTO> result;
+        DubTaskDTO data;
         try {
-            result = callEngine(() -> enginePoll.get()
+            EngineResp<DubTaskDTO> result = callEngine(() -> enginePoll.get()
                     .uri(URL_DUB_TASK_GET + task.getEngineTaskId())
                     .retrieve()
                     .body(new ParameterizedTypeReference<>() {
                     }));
+            data = result.getData();
         } catch (AurisException e) {
             // Engine TTL expired / restarted and lost the in-memory task → mark failed locally; don't let it run forever
             if (Objects.equals(e.getCode(), AIErrorCode.TASK_NOT_FOUND.getCode())) {
@@ -174,31 +187,64 @@ public class DubbingService {
             }
             throw e;
         }
-        DubTaskDTO d = result.getData();
-        int st = d.getStatus() == null ? DubbingTaskStatus.RUNNING.getCode() : d.getStatus();   // engine oddity fallback: treat as running
+        applyEngineSnapshot(task, data);   // 与回调(推)共用同一回写:守卫、stage 只升不降
+        return to(task);
+    }
+
+    // ===================== P13-D3 状态回流:推(回调)为主,拉(轮询)兜底 =====================
+
+    /**
+     * 两路共用的回写:回调(推)与轮询(拉)都走这里。返回 false = 被单调守卫忽略。
+     * 纪律:DB 终态不可逆;stage_index 只升不降;updated_at 显式写(MP updateById 带旧值会压住 ON UPDATE)。
+     * 包级可见:单测直接钉守卫的两条纪律。
+     */
+    boolean applyEngineSnapshot(DubbingTaskDO task, DubTaskDTO data) {
+        if (DubbingTaskStatus.isTerminal(task.getStatus())) {
+            return false;   // DB 已终态:迟到的非终态快照 / 重放的旧快照一律忽略
+        }
+        int st = data.getStatus() == null ? DubbingTaskStatus.RUNNING.getCode() : data.getStatus();   // engine oddity fallback: treat as running
         if (st == DubbingTaskStatus.COMPLETED.getCode()) {
             task.setStatus(DubbingTaskStatus.COMPLETED.getCode());
-            task.setTitle(d.getTitle());
-            task.setAudioBytes(d.getAudioBytes());
-            task.setStageIndex(d.getStageTotal());
+            task.setTitle(data.getTitle());
+            task.setAudioBytes(data.getAudioBytes());
+            task.setStageIndex(data.getStageTotal());
         } else if (st == DubbingTaskStatus.FAILED.getCode()) {
             task.setStatus(DubbingTaskStatus.FAILED.getCode());
-            task.setErrorMsg(truncate(d.getError()));
+            task.setErrorMsg(truncate(data.getError()));
         } else {
             task.setStatus(DubbingTaskStatus.RUNNING.getCode());   // INIT/RUNNING: mark running on first poll, advance stage
-            task.setStageIndex(d.getStageIndex());
+            task.setStageIndex(Math.max(nz(task.getStageIndex()), nz(data.getStageIndex())));   // 只升不降
         }
-        if (d.getTitle() != null && task.getTitle() == null) {
-            task.setTitle(d.getTitle());   // title exists once download finishes, backfill early
+        if (data.getTitle() != null && task.getTitle() == null) {
+            task.setTitle(data.getTitle());   // title exists once download finishes, backfill early
         }
-        if (d.getStageTotal() != null && d.getStageTotal() > 0) {
-            task.setStageTotal(d.getStageTotal());   // stage_total defers to engine (corrects the coarse guess)
+        if (data.getStageTotal() != null && data.getStageTotal() > 0) {
+            task.setStageTotal(data.getStageTotal());   // stage_total defers to engine (corrects the coarse guess)
         }
-        if (d.getKind() != null && !d.getKind().isBlank()) {
-            task.setKind(d.getKind());
+        if (data.getKind() != null && !data.getKind().isBlank()) {
+            task.setKind(data.getKind());
         }
+        task.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));   // 显式写:不写就冻在创建时间(P12-D7)
         mapper.updateById(task);
-        return to(task);
+        return true;
+    }
+
+    /** 回调入口(推):token 定位行 = 鉴权(capability URL)。查无 → 404,无 token / 错 token / 任务不存在不区分。 */
+    public void onEngineEvent(String token, DubTaskDTO data) {
+        DubbingTaskDO task = StringUtils.hasText(token)
+                ? mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery()
+                        .eq(DubbingTaskDO::getCallbackToken, token))
+                : null;   // 空 token 不进 SQL:eq(column, null) 生成 "= NULL" 永远不命中,不如直接 404
+        if (task == null) {
+            log.warn("engine event rejected: unknown token");
+            throw new AurisException(AIErrorCode.TASK_NOT_FOUND);
+        }
+        boolean applied = applyEngineSnapshot(task, data);
+        log.info("engine event: id={} status={} stage={} applied={}", task.getId(), data.getStatus(), data.getStageIndex(), applied);
+    }
+
+    private static int nz(Integer i) {
+        return i == null ? 0 : i;
     }
 
     public PageResp<DubbingTaskResp> list(Long userId, int page, int size) {
