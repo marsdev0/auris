@@ -1,7 +1,4 @@
-"""任务状态回流(推模式):tasks.set 之后把注册表快照推到 ai 随单下发的 callback_url。
-
-失败退避重试、永不抛入管线——与 tracing 同纪律:回写不影响任务成败。
-丢失场景(ai 不可达超重试窗口)由前端心跳的拉模式兜底。
+"""任务状态回流
 """
 import asyncio
 
@@ -28,7 +25,7 @@ def fire(task_id: str) -> None:
     if t is None or not t.callback_url:
         return
     # 快照必须在 fire 这一刻取:相邻两个 stage 可能是纯 CPU、不让出 loop(RESPLIT→SYNTH),
-    # 放到 _push 里再取会把两次都拍成后一个状态(e2e 实测 stage 4 丢、stage 5 重复)
+    # 放到 _push 里再取会把两次都拍成后一个状态
     body = {"event": _event_of(t.status), "task": t.to_public()}
     task = asyncio.create_task(_push(task_id, t.callback_url, body))
     # 不要让后台任务跑到一半被垃圾回收
@@ -38,7 +35,6 @@ def fire(task_id: str) -> None:
 
 
 async def _push(task_id: str, url: str, body: dict) -> None:
-    """推 fire() 已经拍好的快照;任何异常止于此。"""
     for attempt in range(1, _RETRY + 1):
         try:
             async with httpx.AsyncClient(timeout=_TIMEOUT) as c:

@@ -191,16 +191,10 @@ public class DubbingService {
         return to(task);
     }
 
-    // ===================== P13-D3 状态回流:推(回调)为主,拉(轮询)兜底 =====================
 
-    /**
-     * 两路共用的回写:回调(推)与轮询(拉)都走这里。返回 false = 被单调守卫忽略。
-     * 纪律:DB 终态不可逆;stage_index 只升不降;updated_at 显式写(MP updateById 带旧值会压住 ON UPDATE)。
-     * 包级可见:单测直接钉守卫的两条纪律。
-     */
     boolean applyEngineSnapshot(DubbingTaskDO task, DubTaskDTO data) {
         if (DubbingTaskStatus.isTerminal(task.getStatus())) {
-            return false;   // DB 已终态:迟到的非终态快照 / 重放的旧快照一律忽略
+            return false;
         }
         int st = data.getStatus() == null ? DubbingTaskStatus.RUNNING.getCode() : data.getStatus();   // engine oddity fallback: treat as running
         if (st == DubbingTaskStatus.COMPLETED.getCode()) {
