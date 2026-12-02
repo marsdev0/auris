@@ -9,8 +9,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mars.auris.ai.byok.model.DubbingGrant;
 import com.mars.auris.ai.byok.service.ByokService;
 import com.mars.auris.ai.config.StorageProperties;
+import com.mars.auris.ai.dubbing.config.DubbingProperties;
 import com.mars.auris.ai.dubbing.entity.DubbingTaskDO;
 import com.mars.auris.ai.dubbing.mapper.DubbingTaskMapper;
+import com.mars.auris.ai.dubbing.model.engine.DubTaskDTO;
 import com.mars.auris.ai.dubbing.model.request.DubbingSubmitReq;
 import com.mars.auris.ai.engine.EngineClient;
 import com.mars.auris.ai.error.AIErrorCode;
@@ -33,10 +35,13 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -49,8 +54,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * DubbingService.submitUrl main-flow unit test (P13 D3): BYOK gate ordering, byok body forwarding,
- * snapshot persistence, uk idempotent reuse. Poll/asset paths are not covered (main flow only).
+ * DubbingService unit test (P13 D3): submitUrl — BYOK gate ordering, byok body forwarding, snapshot persistence,
+ * uk idempotent reuse, callback_url issuance; P13-D3 write-back — callback token lookup and monotonic guard.
+ * Asset paths are not covered.
  *
  * @author geyan
  * @date 2026/11/11
@@ -82,6 +88,9 @@ class DubbingServiceTest {
 
     @Mock
     private ByokService byokService;
+
+    @Mock
+    private DubbingProperties dubbingProperties;
 
     @Spy
     private EngineClient engineClient = new EngineClient();
@@ -123,6 +132,7 @@ class DubbingServiceTest {
             return 1;
         }).when(mapper).insert(any(DubbingTaskDO.class));
         RestClient.RequestBodySpec bodySpec = mockEngineSubmitOk("e123abc");
+        when(dubbingProperties.getCallbackUrl()).thenReturn("http://ai:8081");
 
         SubmitTaskResp resp = dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3");
 
@@ -139,6 +149,12 @@ class DubbingServiceTest {
         verify(mapper).insert(insertCaptor.capture());
         assertEquals("{\"llm\":{\"config_id\":9}}", insertCaptor.getValue().getConfigSnapshot());
         verify(mapper).updateById(any(DubbingTaskDO.class));
+        // P13-D3: callback_url carries the row's own token (capability URL), token is 32 hex
+        String callbackUrl = (String) body.get("callback_url");
+        assertTrue(callbackUrl.startsWith("http://ai:8081/internal/dubbing/event?token="));
+        String token = callbackUrl.substring(callbackUrl.indexOf('=') + 1);
+        assertEquals(32, token.length());
+        assertEquals(token, insertCaptor.getValue().getCallbackToken());
     }
 
     // ========== engine reject: row marked failed and trace kept ==========
@@ -178,6 +194,82 @@ class DubbingServiceTest {
 
         assertEquals("888", resp.getRecordId());
         verifyNoInteractions(engineSubmit);
+    }
+
+    // ========== P13-D3 callback (push): token locates the row = auth ==========
+
+    @Test
+    void onEngineEvent_unknownToken_404WithoutWrite() {
+        when(mapper.selectOne(any())).thenReturn(null);
+
+        AurisException ex = assertThrows(AurisException.class,
+                () -> dubbingService.onEngineEvent("deadbeef", new DubTaskDTO()));
+
+        assertEquals(AIErrorCode.TASK_NOT_FOUND.getCode(), ex.getCode());
+        verify(mapper, never()).updateById(any(DubbingTaskDO.class));
+    }
+
+    @Test
+    void onEngineEvent_blankToken_404WithoutQuery() {
+        assertThrows(AurisException.class, () -> dubbingService.onEngineEvent("  ", new DubTaskDTO()));
+        verifyNoInteractions(mapper);   // blank token never reaches SQL
+    }
+
+    // ========== P13-D3 monotonic guard (shared by push and pull) ==========
+
+    @Test
+    void applyEngineSnapshot_dbTerminal_ignoresEverything() {
+        DubbingTaskDO task = row(2, 6);   // COMPLETED
+        DubTaskDTO d = new DubTaskDTO();
+        d.setStatus(1);                   // late RUNNING snapshot
+        d.setStageIndex(2);
+
+        assertFalse(dubbingService.applyEngineSnapshot(task, d));
+
+        assertEquals(2, task.getStatus());
+        verify(mapper, never()).updateById(any(DubbingTaskDO.class));
+    }
+
+    @Test
+    void applyEngineSnapshot_stageIndexNeverDecreases() {
+        DubbingTaskDO task = row(1, 4);
+        DubTaskDTO d = new DubTaskDTO();
+        d.setStatus(1);
+        d.setStageIndex(2);               // replayed / out-of-order old snapshot
+
+        assertTrue(dubbingService.applyEngineSnapshot(task, d));
+
+        assertEquals(4, task.getStageIndex());
+    }
+
+    @Test
+    void applyEngineSnapshot_writesUpdatedAtExplicitly() {
+        DubbingTaskDO task = row(1, 0);
+        LocalDateTime created = LocalDateTime.of(2026, 11, 30, 0, 0);
+        task.setUpdatedAt(created);       // MP updateById would write this old value back, freezing ON UPDATE
+        DubTaskDTO d = new DubTaskDTO();
+        d.setStatus(1);
+        d.setStageIndex(1);
+
+        dubbingService.applyEngineSnapshot(task, d);
+
+        assertNotNull(task.getUpdatedAt());
+        assertTrue(task.getUpdatedAt().isAfter(created));
+        verify(mapper).updateById(task);
+    }
+
+    // ========== helpers: a dubbing_task row as loaded from DB ==========
+
+    private static DubbingTaskDO row(int status, int stageIndex) {
+        DubbingTaskDO t = new DubbingTaskDO();
+        t.setId(1L);
+        t.setUserId(USER_ID);
+        t.setEngineTaskId("e1");
+        t.setStatus(status);
+        t.setStageIndex(stageIndex);
+        t.setStageTotal(6);
+        t.setCallbackToken("tok");
+        return t;
     }
 
     // ========== helpers: mock the engine submit chain (JSON body + PTR unwrap) ==========

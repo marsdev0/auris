@@ -60,4 +60,6 @@ public class DubbingTaskDO {
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;
+
+    private String callbackToken;
 }

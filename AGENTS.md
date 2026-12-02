@@ -30,8 +30,8 @@
 
 - 代码注释一律中文；文档、commit message 一律英文（开源项目规范）；面向用户的错误消息保持英文。
 - 服务默认按多实例/可水平扩展设计：不得把单实例假设固化进链路（直连地址、本地盘状态、进程内存权威）；状态外置（DB/Redis/S3/Kafka）优先。
-- commit 遵循 Conventional Commits，scope 按模块：`ai` / `push` / `user` / `gateway` / `web`（前端）/ `engine` / `asr` / `common`。
-- 一次提交只做一件事；跨服务的改动按服务拆成多个 commit。
+- commit 遵循 Conventional Commits，scope 按模块：`ai` / `push` / `user` / `gateway` / `web`（前端）/ `engine` / `asr` / `common`。**message 只写一行 subject，不写 body**（why 写进代码注释或设计文档）。
+- 一次提交只做一件事：**同一特性跨服务（engine / ai / common）的改动合一个 commit**，scope 用特性域（如 `dubbing` / `auth`）；只有无关改动才拆开。
 - Java：Spring Boot 3 + MyBatis-Plus，DO/Mapper/Service/Controller 分层，参考各服务现有结构。
 - engine：ASR provider 插件式（`engine/asr/providers/`），新 provider 实现后注册到 service；来源抓取器放 `engine/sources/`。
 - 数据库表结构以 `server/sql/*.sql` 为准，新增表记得补 SQL 文件。

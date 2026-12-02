@@ -94,7 +94,7 @@ async def _transcribe_seg(audio: bytes, task_id: str, asr_provider=None) -> list
             )
     return out
 
-async def _run_video(task_id: str, url: str, start_stage: VStage = VStage.DOWNLOAD, byok: ByokContext | None = None) -> None:
+async def run_video(task_id: str, url: str, start_stage: VStage = VStage.DOWNLOAD, byok: ByokContext | None = None) -> None:
     resumed = ckp.load_checkpoint(task_id) is not None
     active_task.set(task_id)  # tracing
     try:

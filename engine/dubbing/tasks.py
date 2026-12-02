@@ -24,9 +24,10 @@ class DubbingTask(BaseModel):
     created_at: float
     updated_at: float
     error: str | None = None
+    callback_url: str | None = None
 
     def to_public(self) -> dict:
-        return self.model_dump(exclude={"audio_path", "video_path", "url"})
+        return self.model_dump(exclude={"audio_path", "video_path", "url", "callback_url"})
 
 
 _tasks: dict[str, DubbingTask] = {}
@@ -47,6 +48,9 @@ def set(task_id: str, status: DubStatus | None = None, stage_index: int | None =
     for k, v in kw.items():
         setattr(t, k, v)
     t.updated_at = time.time()
+    if status is not None or stage_index is not None:
+        from engine.dubbing import callbacks
+        callbacks.fire(task_id)
 
 
 def _guess_kind(url: str) -> str:
@@ -58,15 +62,16 @@ def _guess_kind(url: str) -> str:
     return "audio"
 
 
-async def submit(url: str, byok: ByokContext | None = None) -> str:
-    from engine.dubbing.pipeline import _run, _run_video
+async def submit(url: str, byok: ByokContext | None = None, callback_url: str | None = None) -> str:
+    from engine.dubbing import pipeline
     now = time.time()
     task_id = uuid4().hex
     kind = _guess_kind(url)
     _tasks[task_id] = DubbingTask(
         task_id=task_id, created_at=now, updated_at=now,
-        kind=kind, stage_total=len(VStage) if kind == "video" else len(Stage))
-    runner = _run_video if kind == "video" else _run
+        kind=kind, stage_total=len(VStage) if kind == "video" else len(Stage),
+        callback_url=callback_url)
+    runner = pipeline.run_video if kind == "video" else pipeline.run_audio
     asyncio.create_task(runner(task_id, url, byok=byok))
     return task_id
 
@@ -89,10 +94,10 @@ async def cleanup_expired() -> None:
 
 async def resume_pending() -> None:
     """Startup scan: resume tasks interrupted by kill -9 etc. A single task's recovery failure pollutes only itself.
-    Dispatch by checkpoint.kind: video -> VStage+_run_video (8 stages), audio -> Stage+_run (6 stages).
+    Dispatch by checkpoint.kind: video -> VStage+run_video (8 stages), audio -> Stage+run_audio (6 stages).
     Then restore read-only entries of completed tasks for asset serving."""
     from engine.dubbing import checkpoint as ckp
-    from engine.dubbing.pipeline import _run, _run_video
+    from engine.dubbing import pipeline
     from engine.dubbing.types import VStage
     for task_id in ckp.scan_pending():
         state = ckp.load_checkpoint(task_id)
@@ -100,7 +105,7 @@ async def resume_pending() -> None:
             continue
         kind = state.get("kind") or "audio"
         enum_cls = VStage if kind == "video" else Stage
-        runner = _run_video if kind == "video" else _run
+        runner = pipeline.run_video if kind == "video" else pipeline.run_audio
         try:
             start = enum_cls(state["stage_index"])
         except ValueError:
@@ -111,10 +116,12 @@ async def resume_pending() -> None:
             task_id=task_id, status=DubStatus.RUNNING,
             stage_index=int(start), stage_total=len(enum_cls), kind=kind,
             url=state["url"], title=state.get("title"),
-            created_at=now, updated_at=now)
+            created_at=now, updated_at=now,
+            callback_url=state.get("callback_url"))
         asyncio.create_task(runner(task_id, state["url"], start_stage=start))
         logger.info(f"resume {task_id}: {kind} from stage {start.name}")
     _restore_completed()
+
 
 def _restore_completed() -> None:
     """Rebuild completed tasks after restart: the asset route only reads the in-memory

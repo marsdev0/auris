@@ -1,4 +1,4 @@
-from engine.dubbing.pipeline.audio import _run
-from engine.dubbing.pipeline.video import _run_video
+from engine.dubbing.pipeline.audio import run_audio
+from engine.dubbing.pipeline.video import run_video
 
-__all__ = ["_run", "_run_video"]
+__all__ = ["run_audio", "run_video"]

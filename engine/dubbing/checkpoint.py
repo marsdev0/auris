@@ -48,8 +48,11 @@ def save_checkpoint(task_id: str, *, url: str, stage_index: int,
 
     status is persisted as name.lower() ("running" etc., human-readable); conversion lives here, callers pass the enum.
     """
+    from engine.dubbing.tasks import get_task  # 延迟导入:pipeline 两边都 import,顶层互引会绕成环
+    t = get_task(task_id)
     payload = {"v": _V, "task_id": task_id, "url": url, "title": title,
-               "stage_index": stage_index, "status": status.name.lower(), "kind": kind}
+               "stage_index": stage_index, "status": status.name.lower(), "kind": kind,
+               "callback_url": t.callback_url if t else None}
     d = task_dir(task_id)
     d.mkdir(parents=True, exist_ok=True)
     tmp = d / "checkpoint.json.tmp"
