@@ -24,18 +24,18 @@ export interface DubbingTask {
   url: string
   kind: DubKind
   status: DubbingStatus
-  /** 0..stageTotal-1; in-flight means "executing step stageIndex+1" */
-  stageIndex: number
-  stageTotal: number
+  /** 0..stepTotal-1; in-flight means "executing stepIndex+1" */
+  stepIndex: number
+  stepTotal: number
   audioBytes: number | null
   error: string | null
   /** UTC without suffix (full-chain UTC discipline, rendered via fmtUtc) */
   createdAt: string
 }
 
-// ---------- dual-form stage labels (audio 6 steps / video 8 steps, picked by kind) ----------
+// ---------- dual-form step labels (audio 6 steps / video 8 steps, picked by kind) ----------
 
-export const dub_stages = {
+export const dub_steps = {
   audio: [
     { key: 'download', label: '下载' },
     { key: 'transcribe', label: '转写' },
@@ -56,8 +56,8 @@ export const dub_stages = {
   ],
 } as const
 
-export function stagesFor(kind: DubKind) {
-  return dub_stages[kind] ?? dub_stages.audio
+export function stepsFor(kind: DubKind) {
+  return dub_steps[kind] ?? dub_steps.audio
 }
 
 // ---------- api ----------
