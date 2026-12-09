@@ -12,21 +12,21 @@ import lombok.Getter;
 public enum DubbingKind {
 
     /**
-     * Audio pipeline: download -> demux -> ASR -> translate -> TTS -> mux, 6 stages in total
+     * Audio pipeline: download -> demux -> ASR -> translate -> TTS -> mux, 6 steps in total
      */
     AUDIO("audio", 6),
 
     /**
-     * Video pipeline: extra video download / alignment etc., 8 stages in total
+     * Video pipeline: extra video download / alignment etc., 8 steps in total
      */
     VIDEO("video", 8);
 
     private final String code;
 
-    private final int stageTotal;
+    private final int stepTotal;
 
-    DubbingKind(String code, int stageTotal) {
+    DubbingKind(String code, int stepTotal) {
         this.code = code;
-        this.stageTotal = stageTotal;
+        this.stepTotal = stepTotal;
     }
 }

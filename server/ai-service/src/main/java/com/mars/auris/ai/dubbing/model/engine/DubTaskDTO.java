@@ -10,14 +10,16 @@ import lombok.Data;
 public class DubTaskDTO {
     /** 0-init 1-running 2-completed 3-failed (same vocabulary as DO/SQL/engine DubStatus) */
     private Integer status;
-    @JsonProperty("stage_index")
-    private Integer stageIndex;
-    @JsonProperty("stage_total")
-    private Integer stageTotal;
+    @JsonProperty("step_index")
+    private Integer stepIndex;
+    @JsonProperty("step_total")
+    private Integer stepTotal;
     /** audio|video (engine is the single source of truth for kind, calibrated on poll) */
     private String kind;
     private String title;
     private String error;
     @JsonProperty("audio_bytes")
     private Long audioBytes;
+    /** Dispatch generation handed to the engine on dispatch; echoed on callback. Must equal the row's lease_epoch. */
+    private Integer epoch;
 }

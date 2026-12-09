@@ -59,4 +59,9 @@ auris:
 
 
 dubbing:
-  callback-url: http://127.0.0.1:8081
+  callback-url: ${DUBBING_CALLBACK_URL:http://127.0.0.1:8081}   # 本 ai 实例对 engine 可达的地址(多 ai 各配各的)
+  lease-ttl-s: 90                      # 任务 / 实例租约;engine 心跳 30 s(DUB_HEARTBEAT_S),容忍两次丢拍
+  max-attempt: 3                       # 真正派出的次数上限,超过且租约再过期 → FAILED
+  internal-token: ${INTERNAL_TOKEN:}   # engine ↔ ai 内部接口口令;留空 = 不鉴权(仅本机联调)
+  dispatch-interval-ms: 2000           # DispatchRetryLoop 一轮的间隔
+  lease-scan-interval-ms: 10000        # LeaseScanner 一轮的间隔

@@ -53,13 +53,13 @@ def test_no_callback_url_sends_nothing(monkeypatch):
 
 def test_ok_pushes_public_snapshot_once(monkeypatch):
     seen = _install(monkeypatch, 200)
-    asyncio.run(_fire_and_wait(_task(status=DubStatus.RUNNING, stage_index=3)))
+    asyncio.run(_fire_and_wait(_task(status=DubStatus.RUNNING, step_index=3)))
 
     assert len(seen) == 1
     assert str(seen[0].url) == URL
     body = json.loads(seen[0].content)
-    assert body["event"] == "stage"
-    assert body["task"]["stage_index"] == 3
+    assert body["event"] == "progress"
+    assert body["task"]["step_index"] == 3
     assert "callback_url" not in body["task"]   # 含 token,绝不外泄
 
 
@@ -75,25 +75,25 @@ def test_404_is_not_retried(monkeypatch):
     assert len(seen) == 1
 
 
-def test_set_fires_only_on_status_or_stage_change(monkeypatch):
+def test_set_fires_only_on_status_or_step_change(monkeypatch):
     fired = []
     monkeypatch.setattr(cb, "fire", lambda tid: fired.append(tid))
     tid = _task()
     tasks.set(tid, title="下载完成只改标题")     # 不推
-    tasks.set(tid, stage_index=2)               # 推
+    tasks.set(tid, step_index=2)               # 推
     tasks.set(tid, DubStatus.FAILED, error="x")  # 推
     assert fired == [tid, tid]
 
 
-def test_consecutive_sets_without_yield_push_each_state(monkeypatch):
-    """相邻 stage 纯 CPU 不让出 loop(RESPLIT→SYNTH):快照必须在 fire 那一刻取,否则两次都推后一个状态(e2e 实测)。"""
+def test_consecutive_sets_without_yield_push_each_snapshot(monkeypatch):
+    """相邻 step 纯 CPU 不让出 loop(RESPLIT→SYNTH):快照必须在 fire 那一刻取,否则两次都推后一个状态(e2e 实测)。"""
     seen = _install(monkeypatch, 200)
-    tid = _task(status=DubStatus.RUNNING, stage_index=3)
+    tid = _task(status=DubStatus.RUNNING, step_index=3)
 
     async def run():
-        tasks.set(tid, stage_index=4)       # 同步,不让出 loop
-        tasks.set(tid, stage_index=5)
+        tasks.set(tid, step_index=4)       # 同步,不让出 loop
+        tasks.set(tid, step_index=5)
         await asyncio.gather(*cb._inflight)
 
     asyncio.run(run())
-    assert sorted(json.loads(r.content)["task"]["stage_index"] for r in seen) == [4, 5]
+    assert sorted(json.loads(r.content)["task"]["step_index"] for r in seen) == [4, 5]

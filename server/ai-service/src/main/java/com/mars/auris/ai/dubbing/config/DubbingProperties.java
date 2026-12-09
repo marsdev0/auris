@@ -14,4 +14,11 @@ import org.springframework.context.annotation.Configuration;
 public class DubbingProperties {
 
     private String callbackUrl;
+
+    /** Task lease TTL in seconds: engine heartbeats every 30s, two missed beats tolerated */
+    private int leaseTtlS = 90;
+
+    private int maxAttempt = 3;
+
+    private String internalToken;
 }
