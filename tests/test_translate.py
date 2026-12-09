@@ -1,6 +1,6 @@
 # Copyright (c) 2026 marsdev0
 # Licensed under the MIT License. See the LICENSE file for details.
-"""translate stage 调试/冒烟(P12-D4 ②)。用法:仓库根目录
+"""translate step 调试/冒烟(P12-D4 ②)。用法:仓库根目录
 
   uv run python tests/test_translate.py        # 三个场景全跑
   uv run python tests/test_translate.py 2      # 只跑场景 2

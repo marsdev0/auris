@@ -6,7 +6,7 @@
 - Key convention (decision 2): dubbing/{task_id}/{output.mp4|narration.mp3|dub.srt}, no DB column needed;
 - Bucket is lazily ensured on first upload (idempotent head-then-create);
 - boto3 is synchronous: calls go through asyncio.to_thread (the engine is asyncio-based;
-  only 1-2 uploads per task at terminal state, not worth an aioboto3 dependency);
+  manifest.S3Store shares one client via asyncio.to_thread — not worth an aioboto3 dependency);
 - Failure semantics (decision 5): missing files / network errors propagate -> pipeline _fail()
   marks the task FAILED, no degraded dual path.
 """
@@ -14,6 +14,7 @@ import asyncio
 from pathlib import Path
 
 import boto3
+import botocore.handlers
 from botocore.client import Config as BotoConfig
 from loguru import logger
 
@@ -22,10 +23,12 @@ from engine.config import DUB, STORAGE
 _bucket_ready = False
 
 
-def _client():
-    """Create a fresh client per upload: only 1-2 calls per task, connection reuse gains
-    nothing — traded for no global state and thread safety."""
-    return boto3.client(
+def client():
+    """Construct a client. Two callers, two premises:
+    - upload_artifacts (here): a fresh client per call is fine — 1-2 calls per task;
+    - manifest.S3Store: holds ONE long-lived client for the whole process — 400+ calls per task,
+      a fresh client per call would mean a fresh TCP/TLS handshake per call. Client is thread-safe (botocore docs)."""
+    s3 = boto3.client(
         "s3",
         endpoint_url=STORAGE.ENDPOINT,
         aws_access_key_id=STORAGE.ACCESS_KEY,
@@ -33,9 +36,14 @@ def _client():
         region_name=STORAGE.REGION,
         config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "path"}),
     )
+    # RustFS 不回 "100 Continue",而 botocore 给每个带请求体的 PUT 无条件加 Expect: 100-continue,
+    # 等不到就白等 1 s 才发请求体——实测每次 PUT 1030 ms,去掉后 ~15 ms(2026-12-06 双实例演练定位;
+    # 一个任务几百次 PUT,差的是七八分钟)。S3 本尊会回 100,所以 botocore 默认不觉得有问题。
+    s3.meta.events.unregister("before-call.s3", botocore.handlers.add_expect_header)
+    return s3
 
 
-def _ensure_bucket(s3):
+def ensure_bucket(s3):
     """Idempotent bucket ensure: head 404 -> create."""
     global _bucket_ready
     if _bucket_ready:
@@ -56,8 +64,8 @@ def _upload_artifacts(task_id: str, kind: str) -> list[str]:
     """
     tdir: Path = DUB.DIR / task_id
     names = ["output.mp4", "dub.srt"] if kind == "video" else ["narration.mp3"]
-    s3 = _client()
-    _ensure_bucket(s3)
+    s3 = client()
+    ensure_bucket(s3)
     keys = []
     for name in names:
         p = tdir / name

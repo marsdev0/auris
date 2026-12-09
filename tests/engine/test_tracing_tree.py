@@ -1,11 +1,11 @@
 """服务端视角的树形测试(P13-D4 步骤 8 / 规则 4):@observe() 嵌套调用自动挂父节点,从接收端验证。
 
-子进程:本地 HTTP 接收端 → LANGFUSE_* 指向它 → init → 按"根 / stage / generation"的嵌套结构跑
+子进程:本地 HTTP 接收端 → LANGFUSE_* 指向它 → init → 按"根 / step / generation"的嵌套结构跑
 "成功任务 / 失败任务 / 续跑 / 无活动任务" → shutdown。
 主进程:接收端收 OTLP protobuf,解码成 span 列表后断言:
-  - 所有 stage 直接挂在根下(不是串成链);generation 挂在当前 stage 下
-  - 失败时根为 ERROR;stage 的 WARNING 落对位置
-  - 续跑:同一 trace_id 出现第二个根(input.resumed = true),续跑起点 stage 带 resumed
+  - 所有 step 直接挂在根下(不是串成链);generation 挂在当前 step 下
+  - 失败时根为 ERROR;step 的 WARNING 落对位置
+  - 续跑:同一 trace_id 出现第二个根(input.resumed = true),续跑起点 step 带 resumed
   - 没有活动任务的 generation 不产生 observation
   - score 走批量接口,请求体是数组,traceId 正确
 
@@ -50,48 +50,48 @@ async def llm_batch(n):
                                  metadata={"attempts": 1})
 
 
-@shim.observe(name="stage.download", as_type="span", capture_input=False, capture_output=False)
-async def stage_download():
+@shim.observe(name="step.download", as_type="span", capture_input=False, capture_output=False)
+async def step_download():
     shim.get_client().update_current_span(metadata={"src_bytes": 100})
 
 
-@shim.observe(name="stage.transcribe", as_type="span", capture_input=False, capture_output=False)
-async def stage_transcribe():
+@shim.observe(name="step.transcribe", as_type="span", capture_input=False, capture_output=False)
+async def step_transcribe():
     lf = shim.get_client()
     lf.update_current_span(metadata={"path": "vad", "segments": 2, "asr_failed": 0, "asr_empty_ok": 1})
     await asr_seg(0)
     lf.update_current_span(level="WARNING", status_message="1 segment(s) returned empty text")
 
 
-@shim.observe(name="stage.translate", as_type="span", capture_input=False, capture_output=False)
-async def stage_translate(resumed=False):
+@shim.observe(name="step.translate", as_type="span", capture_input=False, capture_output=False)
+async def step_translate(resumed=False):
     await llm_batch(1)
     if resumed:
         shim.get_client().update_current_span(metadata={"resumed": True})
 
 
 @shim.observe(name="dubbing.video", as_type="chain", capture_input=False, capture_output=False)
-async def video_root(task_id, stages, fail=False):
+async def video_root(task_id, steps, fail=False):
     lf = shim.get_client()
-    lf.update_current_span(input={"start_stage": stages[0], "resumed": "download" not in stages})
-    for s in stages:
+    lf.update_current_span(input={"start_step": steps[0], "resumed": "download" not in steps})
+    for s in steps:
         if s == "download":
-            await stage_download()
+            await step_download()
         elif s == "transcribe":
-            await stage_transcribe()
+            await step_transcribe()
         elif s == "translate":
-            await stage_translate(resumed="download" not in stages)
+            await step_translate(resumed="download" not in steps)
     lf.update_current_span(output={"status": "FAILED" if fail else "COMPLETED", "error": "boom" if fail else None},
                            level="ERROR" if fail else None, status_message="boom" if fail else None,
                            metadata={"title": "hello"})
     lf.create_score(name="l1_window_fit_ratio", value=0.6, trace_id=task_id, data_type="NUMERIC")
 
 
-async def run(task_id, stages, fail=False):
+async def run(task_id, steps, fail=False):
     shim.active_task.set(task_id)
     try:
         with shim.propagate_attributes(session_id=task_id, tags=["video"], trace_name="dubbing.video"):
-            await video_root(task_id, stages, fail=fail, langfuse_trace_id=task_id)
+            await video_root(task_id, steps, fail=fail, langfuse_trace_id=task_id)
     finally:
         shim.active_task.set(None)
 
@@ -228,10 +228,10 @@ def test_tree_shape():
     r2 = [r for r in roots if r["trace_id"] == T2][0]
     r3 = [r for r in roots if r["trace_id"] == T1 and inout(r, "input")["resumed"]][0]
 
-    # 任务 1:所有 stage 直接挂在根下(不是串成链);generation 挂在当前 stage 下
+    # 任务 1:所有 step 直接挂在根下(不是串成链);generation 挂在当前 step 下
     children = {s["name"] for s in spans if s["trace_id"] == T1 and s["parent_span_id"] == r1["span_id"]}
-    assert children == {"stage.download", "stage.transcribe", "stage.translate"}, children
-    dl, tr_, tl = by("stage.download", T1)[0], by("stage.transcribe", T1)[0], by("stage.translate", T1)[0]
+    assert children == {"step.download", "step.transcribe", "step.translate"}, children
+    dl, tr_, tl = by("step.download", T1)[0], by("step.transcribe", T1)[0], by("step.translate", T1)[0]
     assert meta(dl) == {"src_bytes": 100}
     assert attrs(tr_)["langfuse.observation.level"] == "WARNING"
     assert "empty text" in attrs(tr_)["langfuse.observation.status_message"]
@@ -254,11 +254,11 @@ def test_tree_shape():
     assert attrs(r2)["langfuse.observation.status_message"] == "boom"
     assert inout(r2, "output")["status"] == "FAILED"
 
-    # 续跑:同 trace 第二个根;起点 stage 带 resumed
+    # 续跑:同 trace 第二个根;起点 step 带 resumed
     assert r3["span_id"] != r1["span_id"]
-    assert inout(r3, "input") == {"start_stage": "translate", "resumed": True}
-    assert {s["name"] for s in spans if s["trace_id"] == T1 and s["parent_span_id"] == r3["span_id"]} == {"stage.translate"}
-    assert meta(by("stage.translate", T1)[1])["resumed"] is True
+    assert inout(r3, "input") == {"start_step": "translate", "resumed": True}
+    assert {s["name"] for s in spans if s["trace_id"] == T1 and s["parent_span_id"] == r3["span_id"]} == {"step.translate"}
+    assert meta(by("step.translate", T1)[1])["resumed"] is True
 
     # score:批量接口,数组体,traceId 正确
     assert any(s.get("traceId") in (T1, T2) and s.get("name") == "l1_window_fit_ratio"

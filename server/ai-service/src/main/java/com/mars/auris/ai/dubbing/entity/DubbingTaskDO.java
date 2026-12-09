@@ -45,11 +45,11 @@ public class DubbingTaskDO {
     /** 0-init 1-running 2-completed 3-failed, see DubbingTaskStatus enum */
     private Integer status;
 
-    /** Current stage (0-based) */
-    private Integer stageIndex;
+    /** Current step (0-based) */
+    private Integer stepIndex;
 
-    /** Stage total (audio 6 / video 8, calibrated from the engine response on first poll) */
-    private Integer stageTotal;
+    /** Step total (audio 6 / video 8, calibrated from the engine response on first poll) */
+    private Integer stepTotal;
 
     /** Artifact size (filled on completion; mp4 size for video tasks) */
     private Long audioBytes;
@@ -62,4 +62,17 @@ public class DubbingTaskDO {
     private LocalDateTime updatedAt;
 
     private String callbackToken;
+    // ---- P13-D2 multi-instance scheduling ----
+    /** Engine instance holding this task (engine_instance.id); null = not dispatched / released */
+    private String engineInstanceId;
+    /** Dispatch generation = fencing token: +1 on every claim; engine echoes it on heartbeat / callback */
+    private Integer leaseEpoch;
+    /** Lease expiry (UTC). Heartbeat renews; expired rows are reclaimed to INIT by LeaseScanner */
+    private LocalDateTime leaseExpiresAt;
+    /** Dispatches that actually left the building; >= max_attempt with the lease expired again -> FAILED */
+    private Integer attempt;
+    /** Last heartbeat / event (observability) */
+    private LocalDateTime lastEventAt;
+    /** Heartbeat payload {"step":..,"units_done":..,"units_total":..} */
+    private String progress;
 }

@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 
-from engine.config import APP
+from engine.config import APP, DUB
 from engine.asr.router import router as asr_router
 from engine.sources.router import router as sources_router
 from engine.byok.router import router as byok_router
@@ -43,9 +43,17 @@ async def lifespan(app: FastAPI):
 
     from engine.dubbing import tasks as dub_tasks
     dub_cleanup = asyncio.create_task(dub_tasks.cleanup_expired())
+    # 多实例:注册 + 心跳(30 s)。CONTROL_BASE_URL 没配 = 配置错误——报错、不注册,这个实例不会被派单
+    # (不拦启动:engine 还有转写等别的功能,不因配音的配置起不来)
+    from engine.dubbing import instance
+    if not DUB.CONTROL_BASE_URL:
+        logger.error("CONTROL_BASE_URL is not set: this engine will not register and will receive no dispatches")
+        inst_hb = None
+    else:
+        inst_hb = asyncio.create_task(instance.register_loop())
 
     from engine.telemetry import tracing
-    # tracing:启动检查,失败只告警不拦启动;放在 resume_pending 之前——续跑任务一上来就会上报
+    # tracing:启动检查,失败只告警不拦启动;放在其他后台协程上报之前
     await tracing.init()
 
     from engine.dubbing import prompts as prm
@@ -53,12 +61,12 @@ async def lifespan(app: FastAPI):
     prompt_warm = asyncio.create_task(prm.keep_warm(
         [prm.PROMPT_AUDIO_BATCH, prm.PROMPT_SINGLE, prm.PROMPT_VIDEO_BATCH]))
 
-    await dub_tasks.resume_pending()
-
     yield
     cleanup_task.cancel()
     dub_cleanup.cancel()
     prompt_warm.cancel()
+    if inst_hb:
+        inst_hb.cancel()  # 不发下线:注册表靠 heartbeat_at 过期,kill -9 也是同一条路
     await tracing.shutdown()
     logger.info("service shutting down...")
 

@@ -17,14 +17,14 @@ _inflight: set[asyncio.Task] = set()
 
 
 def _event_of(status: DubStatus) -> str:
-    return {DubStatus.COMPLETED: "done", DubStatus.FAILED: "failed"}.get(status, "stage")
+    return {DubStatus.COMPLETED: "done", DubStatus.FAILED: "failed"}.get(status, "progress")
 
 
 def fire(task_id: str) -> None:
     t = tasks.get_task(task_id)
     if t is None or not t.callback_url:
         return
-    # 快照必须在 fire 这一刻取:相邻两个 stage 可能是纯 CPU、不让出 loop(RESPLIT→SYNTH),
+    # 快照必须在 fire 这一刻取:相邻两个 step 可能是纯 CPU、不让出 loop(RESPLIT→SYNTH),
     # 放到 _push 里再取会把两次都拍成后一个状态
     body = {"event": _event_of(t.status), "task": t.to_public()}
     task = asyncio.create_task(_push(task_id, t.callback_url, body))
@@ -37,7 +37,7 @@ def fire(task_id: str) -> None:
 async def _push(task_id: str, url: str, body: dict) -> None:
     for attempt in range(1, _RETRY + 1):
         try:
-            async with httpx.AsyncClient(timeout=_TIMEOUT) as c:
+            async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False) as c:  # 同 instance.py:回调是发往控制面的,不经代理
                 r = await c.post(url, json=body)
                 if r.status_code < 300:
                     return

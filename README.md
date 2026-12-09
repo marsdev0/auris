@@ -66,6 +66,23 @@ make run-frontend                                          # :5173 web
 
 > Using an AI coding agent (pi / Claude Code / etc.)? The repo ships an `.agents/skills/auris-dev` orchestration skill — just tell your agent "start auris" to bring up the full stack (with health checks and failure handling).
 
+## Multi-instance Dubbing Engine
+
+The dubbing engine is a stateless worker; `ai-service` is the control plane (MySQL tables `dubbing_task` / `engine_instance`). An engine registers itself at startup (`CONTROL_BASE_URL`) and sends an instance heartbeat every 30 s. Tasks go to the control plane only: it claims the row, dispatches to the engine with the most free slots, and tracks the task with a 90 s lease that the engine renews with a task heartbeat. If an engine dies, the lease lapses and the task is re-dispatched to another instance, which resumes from the append-only progress records in S3 (unit-level for the synthesis step).
+
+```bash
+# .env must point the engine at the control plane (ai-service)
+CONTROL_BASE_URL=http://127.0.0.1:8081
+
+# A second local instance: different port + scratch dir, nothing else changes
+PORT=18010 DUB_DIR=data/dubbing-b make run-engine
+
+# Who is alive, and how many slots are free
+docker exec auris-mysql mysql -uroot -proot auris -e "SELECT id, slots_free, status, heartbeat_at FROM engine_instance"
+```
+
+Kill an engine mid-task and the task completes on another instance within ~100 s (`lease-ttl-s` + scan interval). Heartbeats prove the *process* is alive, not that a task is progressing, so every external call in the pipeline has a timeout (e.g. `DUB_TTS_TIMEOUT_S`).
+
 ## License
 
 [MIT](LICENSE) © 2026 marsdev0

@@ -1,29 +1,15 @@
 import re
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel
-
-from engine.byok.schemas import ByokContext
-from engine.dubbing import tasks
+from fastapi.responses import JSONResponse
+from engine.dubbing import instance, tasks
+from engine.config import DUB
 from engine.dubbing.tasks import DubStatus
+from engine.dubbing.types import DispatchReq
 
 router = APIRouter(prefix="/v1/dubbing", tags=["dubbing"])
 
 _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
-
-
-class SubmitReq(BaseModel):
-    url: str
-    byok: ByokContext | None = None
-    callback_url: str | None = None
-
-
-@router.post("/task", status_code=202)
-async def submit(req: SubmitReq):
-    if not req.url.strip():
-        return {"code": 1, "message": "url 不能为空", "data": None}
-    task_id = await tasks.submit(req.url, byok=req.byok, callback_url=req.callback_url)
-    return {"code": 0, "message": "success", "data": {"task_id": task_id}}
 
 
 @router.get("/task/{task_id}")
@@ -73,3 +59,31 @@ async def asset(task_id: str, request: Request, kind: str = "audio"):
         data = f.read()
     headers["content-length"] = str(len(data))
     return Response(data, media_type=media, headers=headers)
+
+
+@router.post("/task/dispatch")
+async def dispatch(req: DispatchReq):
+    running = tasks.running_count()
+    if running >= DUB.MAX_CONCURRENT_TASKS:
+        return JSONResponse(status_code=503,
+                            content={"code": 1, "message": "busy", "data": {"running": running, "capacity": DUB.MAX_CONCURRENT_TASKS}})
+    try:
+        tasks.accept(req.task_id, req.url, req.kind, req.epoch, req.byok, req.callback_url)
+    except tasks.BusyError:  # 路由层判过一次仍可能满(两次派单之间):准入最终权威在 accept
+        return JSONResponse(status_code=503, content={"code": 1, "message": "busy", "data": None})
+    except ValueError as e:  # 比在跑的派代次还老:这份派单属于被换掉的那一代,控制面该放弃它的响应
+        raise HTTPException(409, str(e))
+    return {
+        "code": 0,
+        "message": "success",
+        "data": {
+            "task_id": req.task_id,
+            "epoch": req.epoch
+        }
+    }
+
+
+@router.get("/instance")
+async def instance_info():
+    """控制面选实例的依据:容量 / 在跑 / 空槽。不鉴权——不含用户数据,注册 / 心跳已经把它报过一遍。"""
+    return {"code": 0, "message": "success", "data": instance.public_info()}

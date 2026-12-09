@@ -25,8 +25,8 @@ public class DubbingTaskResp {
      * init|running|completed|failed
      */
     private String status;
-    private Integer stageIndex;
-    private Integer stageTotal;
+    private Integer stepIndex;
+    private Integer stepTotal;
     private Long audioBytes;
     private String error;
     /**

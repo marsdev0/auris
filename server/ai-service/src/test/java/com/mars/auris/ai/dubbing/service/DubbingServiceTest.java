@@ -4,19 +4,16 @@ package com.mars.auris.ai.dubbing.service;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mars.auris.ai.byok.model.DubbingGrant;
 import com.mars.auris.ai.byok.service.ByokService;
 import com.mars.auris.ai.config.StorageProperties;
 import com.mars.auris.ai.dubbing.config.DubbingProperties;
 import com.mars.auris.ai.dubbing.entity.DubbingTaskDO;
+import com.mars.auris.ai.dubbing.entity.EngineInstanceDO;
 import com.mars.auris.ai.dubbing.mapper.DubbingTaskMapper;
 import com.mars.auris.ai.dubbing.model.engine.DubTaskDTO;
-import com.mars.auris.ai.dubbing.model.request.DubbingSubmitReq;
 import com.mars.auris.ai.engine.EngineClient;
 import com.mars.auris.ai.error.AIErrorCode;
-import com.mars.auris.ai.model.EngineResp;
 import com.mars.auris.ai.transcribe.model.SubmitTaskResp;
 import com.mars.auris.common.error.AurisException;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -28,35 +25,42 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
+import java.net.URI;
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * DubbingService unit test (P13 D3): submitUrl — BYOK gate ordering, byok body forwarding, snapshot persistence,
- * uk idempotent reuse, callback_url issuance; P13-D3 write-back — callback token lookup and monotonic guard.
- * Asset paths are not covered.
+ * DubbingService unit test (P13-D3 + P13-D2): submitUrl — BYOK gate ordering, INIT row with callback token,
+ * uk idempotent reuse, no engine call; dispatch — byok forwarding, engine busy, BYOK gone; write-back — callback
+ * token lookup, epoch fence, directed UPDATEs, step monotonic; heartbeat (P13-D2 step 5) — 404 / 409 / renew.
  *
  * @author geyan
  * @date 2026/11/11
@@ -66,35 +70,24 @@ class DubbingServiceTest {
 
     private static final Long USER_ID = 7L;
 
-    private static final ObjectMapper JSON = new ObjectMapper();
-
     @Mock
     private DubbingTaskMapper mapper;
-
     @Mock
     private RestClient engineSubmit;
-
     @Mock
     private RestClient enginePoll;
-
     @Mock
     private RestClient engineAsset;
-
     @Mock
     private S3Presigner s3Presigner;
-
     @Mock
     private StorageProperties storageProperties;
-
     @Mock
     private ByokService byokService;
-
     @Mock
     private DubbingProperties dubbingProperties;
-
     @Spy
     private EngineClient engineClient = new EngineClient();
-
     @InjectMocks
     private DubbingService dubbingService;
 
@@ -106,12 +99,10 @@ class DubbingServiceTest {
     }
 
     // ========== gate ordering: 403 must precede the insert (uk semantics: row exists = reuse forever) ==========
-
     @Test
     void submitUrl_byokGateRejected_noRowNoEngineCall() {
         when(byokService.resolveForDubbing(USER_ID))
                 .thenThrow(new AurisException(AIErrorCode.MODEL_CONFIG_REQUIRED, "missing: llm,tts"));
-
         AurisException ex = assertThrows(AurisException.class,
                 () -> dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3"));
         assertEquals(AIErrorCode.MODEL_CONFIG_REQUIRED.getCode(), ex.getCode());
@@ -119,66 +110,30 @@ class DubbingServiceTest {
         verifyNoInteractions(engineSubmit);
     }
 
-    // ========== happy path: byok travels on the engine hop, snapshot lands on the row ==========
-
+    // ========== happy path (P13-D2): submit only lands the INIT row; dispatch is the loop's job ==========
     @Test
-    void submitUrl_happyPath_sendsByokBodyAndPersistsSnapshot() throws Exception {
-        Map<String, Object> byokBody = new HashMap<>();
-        byokBody.put("user_id", USER_ID);
-        DubbingGrant grant = new DubbingGrant(byokBody, "{\"llm\":{\"config_id\":9}}");
-        when(byokService.resolveForDubbing(USER_ID)).thenReturn(grant);
+    void submitUrl_happyPath_rowStaysInitWithCallbackToken() {
+        when(byokService.resolveForDubbing(USER_ID))
+                .thenReturn(new DubbingGrant(new HashMap<>(), "{\"llm\":{\"config_id\":9}}"));
         doAnswer(inv -> {
             ((DubbingTaskDO) inv.getArgument(0)).setId(123L);
             return 1;
         }).when(mapper).insert(any(DubbingTaskDO.class));
-        RestClient.RequestBodySpec bodySpec = mockEngineSubmitOk("e123abc");
-        when(dubbingProperties.getCallbackUrl()).thenReturn("http://ai:8081");
-
         SubmitTaskResp resp = dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3");
-
         assertEquals("123", resp.getRecordId());
-        // byok forwarded by reference on the inner-network hop
-        ArgumentCaptor<Object> bodyCaptor = ArgumentCaptor.forClass(Object.class);
-        verify(bodySpec).body(bodyCaptor.capture());
-        @SuppressWarnings("unchecked")
-        Map<String, Object> body = (Map<String, Object>) bodyCaptor.getValue();
-        assertEquals("https://example.com/ep.mp3", body.get("url"));
-        assertSame(byokBody, body.get("byok"));
-        // snapshot persisted on the row
+        verifyNoInteractions(engineSubmit);   // never calls the engine here
         ArgumentCaptor<DubbingTaskDO> insertCaptor = ArgumentCaptor.forClass(DubbingTaskDO.class);
         verify(mapper).insert(insertCaptor.capture());
-        assertEquals("{\"llm\":{\"config_id\":9}}", insertCaptor.getValue().getConfigSnapshot());
-        verify(mapper).updateById(any(DubbingTaskDO.class));
-        // P13-D3: callback_url carries the row's own token (capability URL), token is 32 hex
-        String callbackUrl = (String) body.get("callback_url");
-        assertTrue(callbackUrl.startsWith("http://ai:8081/internal/dubbing/event?token="));
-        String token = callbackUrl.substring(callbackUrl.indexOf('=') + 1);
-        assertEquals(32, token.length());
-        assertEquals(token, insertCaptor.getValue().getCallbackToken());
+        DubbingTaskDO row = insertCaptor.getValue();
+        assertEquals(0, row.getStatus());     // INIT: waits for DispatchRetryLoop
+        assertEquals("{\"llm\":{\"config_id\":9}}", row.getConfigSnapshot());
+        assertEquals(32, row.getCallbackToken().length());   // capability URL token
+        ArgumentCaptor<DubbingTaskDO> updateCaptor = ArgumentCaptor.forClass(DubbingTaskDO.class);
+        verify(mapper).updateById(updateCaptor.capture());
+        assertEquals("123", updateCaptor.getValue().getEngineTaskId());   // engine-side task id = our snowflake id
     }
 
-    // ========== engine reject: row marked failed and trace kept ==========
-
-    @Test
-    void submitUrl_engineRejects_marksRowFailed() {
-        when(byokService.resolveForDubbing(USER_ID)).thenReturn(new DubbingGrant(new HashMap<>(), "{}"));
-        doAnswer(inv -> {
-            ((DubbingTaskDO) inv.getArgument(0)).setId(555L);
-            return 1;
-        }).when(mapper).insert(any(DubbingTaskDO.class));
-        mockEngineSubmitThrow(new RestClientResponseException(
-                "engine 500", 500, "Internal Server Error", null, null, null));
-
-        assertThrows(AurisException.class,
-                () -> dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3"));
-
-        ArgumentCaptor<DubbingTaskDO> captor = ArgumentCaptor.forClass(DubbingTaskDO.class);
-        verify(mapper).updateById(captor.capture());
-        assertEquals(3, captor.getValue().getStatus());   // FAILED
-    }
-
-    // ========== uk idempotency: existing row reused, engine never called again ==========
-
+    // ========== uk idempotency: existing row reused, engine never called ==========
     @Test
     void submitUrl_duplicateUrl_returnsExistingIdWithoutEngineCall() {
         when(byokService.resolveForDubbing(USER_ID))
@@ -189,24 +144,77 @@ class DubbingServiceTest {
         DubbingTaskDO existing = new DubbingTaskDO();
         existing.setId(888L);
         when(mapper.selectOne(any())).thenReturn(existing);
-
         SubmitTaskResp resp = dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3");
-
         assertEquals("888", resp.getRecordId());
         verifyNoInteractions(engineSubmit);
     }
 
-    // ========== P13-D3 callback (push): token locates the row = auth ==========
+    // ========== dispatch (P13-D2 step 4): byok travels by reference on the inner-network hop ==========
+    @Test
+    void dispatch_happyPath_forwardsByokAndCallbackUrl() {
+        when(mapper.selectById(1L)).thenReturn(row(0, 0));
+        Map<String, Object> byokBody = new HashMap<>();
+        byokBody.put("user_id", USER_ID);
+        when(byokService.resolveForDubbing(USER_ID)).thenReturn(new DubbingGrant(byokBody, "{}"));
+        when(dubbingProperties.getCallbackUrl()).thenReturn("http://ai:8081");
+        RestClient.RequestBodyUriSpec uriSpec = mock(RestClient.RequestBodyUriSpec.class);
+        RestClient.RequestBodySpec bodySpec = mock(RestClient.RequestBodySpec.class);
+        when(engineSubmit.post()).thenReturn(uriSpec);
+        when(uriSpec.uri(any(URI.class))).thenReturn(bodySpec);
+        when(bodySpec.headers(any())).thenReturn(bodySpec);
+        when(bodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(bodySpec);
+        when(bodySpec.body(any(Object.class))).thenReturn(bodySpec);
+        when(bodySpec.retrieve()).thenReturn(mock(RestClient.ResponseSpec.class));
 
+        assertTrue(dubbingService.dispatch(inst(), 1L, 2));
+
+        ArgumentCaptor<URI> uriCaptor = ArgumentCaptor.forClass(URI.class);
+        ArgumentCaptor<Object> bodyCaptor = ArgumentCaptor.forClass(Object.class);
+        verify(uriSpec).uri(uriCaptor.capture());
+        verify(bodySpec).body(bodyCaptor.capture());
+        assertEquals("http://h:18000/v1/dubbing/task/dispatch", uriCaptor.getValue().toString());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) bodyCaptor.getValue();
+        assertEquals("1", body.get("task_id"));
+        assertEquals("https://example.com/ep.mp3", body.get("url"));
+        assertEquals("audio", body.get("kind"));
+        assertEquals(2, body.get("epoch"));
+        assertSame(byokBody, body.get("byok"));
+        assertEquals("http://ai:8081/internal/dubbing/event?token=tok", body.get("callback_url"));
+        verify(bodySpec, never()).header(eq("X-Internal-Token"), any());   // no token configured -> no header sent
+    }
+
+    @Test
+    void dispatch_engineBusy_returnsFalseAndLeavesTheRowAlone() {
+        when(mapper.selectById(1L)).thenReturn(row(0, 0));
+        when(byokService.resolveForDubbing(USER_ID)).thenReturn(new DubbingGrant(new HashMap<>(), "{}"));
+        when(dubbingProperties.getCallbackUrl()).thenReturn("http://ai:8081");
+        RestClient.RequestBodySpec bodySpec = mockDispatchChain();
+        when(bodySpec.retrieve()).thenThrow(new RestClientResponseException(
+                "engine 503", 503, "busy", null, null, null));
+        assertFalse(dubbingService.dispatch(inst(), 1L, 1));
+        verify(mapper, never()).update(any(), any());   // putting it back to INIT is the loop's job (releaseToInit)
+    }
+
+    @Test
+    void dispatch_byokGone_marksFailedForGood() {
+        when(mapper.selectById(1L)).thenReturn(row(0, 0));
+        when(byokService.resolveForDubbing(USER_ID))
+                .thenThrow(new AurisException(AIErrorCode.MODEL_CONFIG_REQUIRED, "missing"));
+        assertTrue(dubbingService.dispatch(inst(), 1L, 1));   // "handled": the loop must not release it back to INIT
+        verify(mapper).update(isNull(), any());
+        verifyNoInteractions(engineSubmit);
+    }
+
+    // ========== P13-D3 callback (push): token locates the row = auth ==========
     @Test
     void onEngineEvent_unknownToken_404WithoutWrite() {
         when(mapper.selectOne(any())).thenReturn(null);
-
         AurisException ex = assertThrows(AurisException.class,
                 () -> dubbingService.onEngineEvent("deadbeef", new DubTaskDTO()));
-
         assertEquals(AIErrorCode.TASK_NOT_FOUND.getCode(), ex.getCode());
-        verify(mapper, never()).updateById(any(DubbingTaskDO.class));
+        verify(mapper).selectOne(any());
+        verifyNoMoreInteractions(mapper);
     }
 
     @Test
@@ -215,85 +223,147 @@ class DubbingServiceTest {
         verifyNoInteractions(mapper);   // blank token never reaches SQL
     }
 
-    // ========== P13-D3 monotonic guard (shared by push and pull) ==========
-
+    // ========== write-back (P13-D2 step 6): guards live in the directed UPDATEs ==========
     @Test
     void applyEngineSnapshot_dbTerminal_ignoresEverything() {
         DubbingTaskDO task = row(2, 6);   // COMPLETED
-        DubTaskDTO d = new DubTaskDTO();
-        d.setStatus(1);                   // late RUNNING snapshot
-        d.setStageIndex(2);
-
-        assertFalse(dubbingService.applyEngineSnapshot(task, d));
-
+        assertFalse(dubbingService.applyEngineSnapshot(task, running(2)));
         assertEquals(2, task.getStatus());
-        verify(mapper, never()).updateById(any(DubbingTaskDO.class));
+        verifyNoInteractions(mapper);
     }
 
     @Test
-    void applyEngineSnapshot_stageIndexNeverDecreases() {
+    void applyEngineSnapshot_staleEpoch_ignoredWithoutWrite() {
         DubbingTaskDO task = row(1, 4);
-        DubTaskDTO d = new DubTaskDTO();
-        d.setStatus(1);
-        d.setStageIndex(2);               // replayed / out-of-order old snapshot
+        DubTaskDTO d = running(5);
+        d.setEpoch(0);                    // a beaten generation reporting late
+        assertFalse(dubbingService.applyEngineSnapshot(task, d));
+        assertEquals(4, task.getStepIndex());
+        verifyNoInteractions(mapper);
+    }
 
-        assertTrue(dubbingService.applyEngineSnapshot(task, d));
-
-        assertEquals(4, task.getStageIndex());
+    @Test
+    void applyEngineSnapshot_stepIndexNeverDecreases() {
+        DubbingTaskDO task = row(1, 4);
+        when(mapper.advanceProgress(eq(1L), eq(1), anyInt(), any(), any(), any(), any())).thenReturn(1);
+        assertTrue(dubbingService.applyEngineSnapshot(task, running(2)));
+        ArgumentCaptor<Integer> step = ArgumentCaptor.forClass(Integer.class);
+        verify(mapper).advanceProgress(eq(1L), eq(1), step.capture(), any(), any(), any(), any());
+        assertEquals(4, step.getValue());   // 只升不降:旧快照的 2 不写回
+        assertEquals(4, task.getStepIndex());
     }
 
     @Test
     void applyEngineSnapshot_writesUpdatedAtExplicitly() {
         DubbingTaskDO task = row(1, 0);
         LocalDateTime created = LocalDateTime.of(2026, 11, 30, 0, 0);
-        task.setUpdatedAt(created);       // MP updateById would write this old value back, freezing ON UPDATE
-        DubTaskDTO d = new DubTaskDTO();
-        d.setStatus(1);
-        d.setStageIndex(1);
-
-        dubbingService.applyEngineSnapshot(task, d);
-
+        task.setUpdatedAt(created);       // an MP updateById would write this old value back, freezing ON UPDATE
+        when(mapper.advanceProgress(eq(1L), eq(1), anyInt(), any(), any(), any(), any())).thenReturn(1);
+        assertTrue(dubbingService.applyEngineSnapshot(task, running(1)));
         assertNotNull(task.getUpdatedAt());
         assertTrue(task.getUpdatedAt().isAfter(created));
-        verify(mapper).updateById(task);
+        verify(mapper, never()).updateById(any(DubbingTaskDO.class));
     }
 
-    // ========== helpers: a dubbing_task row as loaded from DB ==========
+    @Test
+    void applyEngineSnapshot_completed_releasesLease() {
+        DubbingTaskDO task = row(1, 2);
+        DubTaskDTO d = new DubTaskDTO();
+        d.setStatus(2);
+        d.setEpoch(1);
+        d.setTitle("T");
+        d.setAudioBytes(9L);
+        d.setStepTotal(6);
+        when(mapper.markCompleted(eq(1L), eq(1), eq("T"), eq(9L), any())).thenReturn(1);
+        assertTrue(dubbingService.applyEngineSnapshot(task, d));
+        assertEquals(2, task.getStatus());
+        assertEquals(6, task.getStepIndex());
+        assertEquals(9L, task.getAudioBytes());
+        assertNull(task.getLeaseExpiresAt());
+    }
 
-    private static DubbingTaskDO row(int status, int stageIndex) {
+    // ========== step 5: task heartbeat renews the lease under the epoch fence ==========
+    @Test
+    void onEngineHeartbeat_blankOrUnknownToken_404() {
+        assertTrue(dubbingService.onEngineHeartbeat("  ", 1, "synth", 0, 0).isEmpty());
+        verifyNoInteractions(mapper);                                 // blank token never reaches SQL
+        when(mapper.selectOne(any())).thenReturn(null);
+        assertTrue(dubbingService.onEngineHeartbeat("deadbeef", 1, "synth", 0, 0).isEmpty());
+    }
+
+    @Test
+    void onEngineHeartbeat_staleEpoch_409WithoutRenew() {
+        when(mapper.selectOne(any())).thenReturn(row(1, 5));          // leaseEpoch = 1
+        assertNull(dubbingService.onEngineHeartbeat("tok", 0, "synth", 2, 9));
+        assertNull(dubbingService.onEngineHeartbeat("tok", null, "synth", 2, 9));
+        verify(mapper, never()).renewLease(any(), anyInt(), any(), any(), any());
+    }
+
+    @Test
+    void onEngineHeartbeat_currentEpoch_renewsAndRecordsProgress() {
+        when(mapper.selectOne(any())).thenReturn(row(1, 5));
+        when(dubbingProperties.getLeaseTtlS()).thenReturn(90);
+        ArgumentCaptor<LocalDateTime> until = ArgumentCaptor.forClass(LocalDateTime.class);
+        ArgumentCaptor<String> progress = ArgumentCaptor.forClass(String.class);
+        when(mapper.renewLease(eq(1L), eq(1), until.capture(), any(), progress.capture())).thenReturn(1);
+
+        Map<String, Object> resp = dubbingService.onEngineHeartbeat("tok", 1, "synth", 12, 40);
+
+        long ttl = Duration.between(LocalDateTime.now(ZoneOffset.UTC), until.getValue()).getSeconds();
+        assertTrue(ttl > 85 && ttl <= 90, "lease extended by leaseTtlS, got " + ttl);
+        assertTrue(progress.getValue().contains("\"step\":\"synth\""));
+        assertTrue(progress.getValue().contains("\"units_done\":12"));
+        assertEquals(until.getValue().toString(), resp.get("lease_expires_at"));
+    }
+
+    @Test
+    void onEngineHeartbeat_rowFlippedUnderUs_409() {
+        when(mapper.selectOne(any())).thenReturn(row(1, 5));
+        when(dubbingProperties.getLeaseTtlS()).thenReturn(90);
+        when(mapper.renewLease(any(), anyInt(), any(), any(), any())).thenReturn(0);   // terminal / lease just flipped
+        assertNull(dubbingService.onEngineHeartbeat("tok", 1, "synth", 12, 40));
+    }
+
+    // ========== helpers: a dubbing_task row as loaded from DB (epoch 1, lease held) ==========
+    private static DubbingTaskDO row(int status, int stepIndex) {
         DubbingTaskDO t = new DubbingTaskDO();
         t.setId(1L);
         t.setUserId(USER_ID);
-        t.setEngineTaskId("e1");
+        t.setEngineTaskId("1");
         t.setStatus(status);
-        t.setStageIndex(stageIndex);
-        t.setStageTotal(6);
+        t.setStepIndex(stepIndex);
+        t.setStepTotal(6);
+        t.setKind("audio");
+        t.setUrl("https://example.com/ep.mp3");
         t.setCallbackToken("tok");
+        t.setLeaseEpoch(1);
+        t.setLeaseExpiresAt(LocalDateTime.now(ZoneOffset.UTC).plusSeconds(90));
         return t;
     }
 
-    // ========== helpers: mock the engine submit chain (JSON body + PTR unwrap) ==========
-
-    private RestClient.RequestBodySpec mockEngineSubmitOk(String engineTaskId) throws Exception {
-        RestClient.RequestBodySpec bodySpec = mockEngineSubmitBase();
-        RestClient.ResponseSpec responseSpec = mock(RestClient.ResponseSpec.class);
-        when(bodySpec.retrieve()).thenReturn(responseSpec);
-        JsonNode data = JSON.readTree("{\"task_id\":\"" + engineTaskId + "\"}");
-        when(responseSpec.body(any(ParameterizedTypeReference.class)))
-                .thenReturn(new EngineResp<>(0, "success", data));
-        return bodySpec;
+    private static DubTaskDTO running(int stepIndex) {
+        DubTaskDTO d = new DubTaskDTO();
+        d.setStatus(1);
+        d.setEpoch(1);
+        d.setStepIndex(stepIndex);
+        return d;
     }
 
-    private void mockEngineSubmitThrow(RuntimeException ex) {
-        RestClient.RequestBodySpec bodySpec = mockEngineSubmitBase();
-        when(bodySpec.retrieve()).thenThrow(ex);
+    private static EngineInstanceDO inst() {
+        EngineInstanceDO inst = new EngineInstanceDO();
+        inst.setInstanceId("h:18000");
+        inst.setHost("h");
+        inst.setPort(18000);
+        return inst;
     }
 
-    private RestClient.RequestBodySpec mockEngineSubmitBase() {
+    /** mock the dispatch chain: POST → uri(absolute) → contentType → body → retrieve */
+    private RestClient.RequestBodySpec mockDispatchChain() {
         RestClient.RequestBodyUriSpec uriSpec = mock(RestClient.RequestBodyUriSpec.class);
         RestClient.RequestBodySpec bodySpec = mock(RestClient.RequestBodySpec.class);
         when(engineSubmit.post()).thenReturn(uriSpec);
-        when(uriSpec.uri("/v1/dubbing/task")).thenReturn(bodySpec);
+        when(uriSpec.uri(any(URI.class))).thenReturn(bodySpec);
+        when(bodySpec.headers(any())).thenReturn(bodySpec);
         when(bodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(bodySpec);
         when(bodySpec.body(any(Object.class))).thenReturn(bodySpec);
         return bodySpec;

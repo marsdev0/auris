@@ -4,18 +4,18 @@ package com.mars.auris.ai.dubbing.service;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.mars.auris.ai.byok.model.DubbingGrant;
 import com.mars.auris.ai.byok.service.ByokService;
+import com.mars.auris.ai.config.StorageProperties;
 import com.mars.auris.ai.dubbing.config.DubbingProperties;
 import com.mars.auris.ai.dubbing.entity.DubbingTaskDO;
+import com.mars.auris.ai.dubbing.entity.EngineInstanceDO;
 import com.mars.auris.ai.dubbing.enums.DubbingKind;
 import com.mars.auris.ai.dubbing.enums.DubbingTaskStatus;
 import com.mars.auris.ai.dubbing.mapper.DubbingTaskMapper;
-import com.mars.auris.ai.config.StorageProperties;
+import com.mars.auris.ai.dubbing.model.engine.DubTaskDTO;
 import com.mars.auris.ai.dubbing.model.response.AssetUrlResp;
 import com.mars.auris.ai.dubbing.model.response.DubbingTaskResp;
-import com.mars.auris.ai.dubbing.model.engine.DubTaskDTO;
 import com.mars.auris.ai.engine.EngineClient;
 import com.mars.auris.ai.error.AIErrorCode;
 import com.mars.auris.ai.model.EngineResp;
@@ -23,6 +23,7 @@ import com.mars.auris.ai.transcribe.model.PageResp;
 import com.mars.auris.ai.transcribe.model.SubmitTaskResp;
 import com.mars.auris.common.error.AurisException;
 import com.mars.auris.common.error.CommonErrorCode;
+import com.mars.auris.common.utils.JsonUtils;
 import com.mars.auris.common.utils.UTools;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +35,7 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.util.DigestUtils;
 import org.springframework.util.StringUtils;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
@@ -41,31 +43,29 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
 
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
 import java.util.function.Supplier;
 
 /**
- * Dubbing task orchestration (D6/D8): submit idempotency (uk_user_url_hash unique-key fallback) + poll-to-DB
- * + asset streaming proxy and presigned url issuing. Two-level polling, each manages its own: getTask only calls
- * engine once for non-terminal tasks and persists progress; list is pure DB read. MySQL is the authoritative
- * state; engine unreachable (404) → local mark-failed, no zombie rows.
+ * Dubbing task orchestration (D6/D8 + P13-D2). MySQL is the authoritative task state; the engine is an execution
+ * detail. Submit only inserts the INIT row — dispatch is {@link com.mars.auris.ai.dubbing.schedule.DispatchRetryLoop}'s
+ * job (claim -> pick -> REST dispatch, the epoch doubles as fencing token). Progress arrives by polling the owning
+ * instance and by heartbeat; terminal state by callback. A dead instance is detected by lease expiry
+ * ({@link com.mars.auris.ai.dubbing.schedule.LeaseScanner}), never by a constant timeout.
  */
 @Slf4j
 @Service
 public class DubbingService {
 
-    private static final String URL_DUB_SUBMIT = "/v1/dubbing/task";
     private static final String URL_DUB_TASK_GET = "/v1/dubbing/task/";
 
-    /** For kind rough-guessing (same vocabulary as engine _guess_kind; authoritative value from engine response) */
+    /**
+     * For kind rough-guessing (same vocabulary as engine _guess_kind; authoritative value from engine response)
+     */
     private static final Set<String> VIDEO_EXT = Set.of(".mp4", ".mkv", ".webm", ".mov");
 
     @Autowired
@@ -98,10 +98,15 @@ public class DubbingService {
     @Autowired
     private DubbingProperties dubbingProperties;
 
+    @Autowired
+    private InstanceRegistry registry;
+
+    // ------------------------------------------------------------------ submit / read
+
     public SubmitTaskResp submitUrl(Long userId, String url) {
         DubbingGrant grant = byokService.resolveForDubbing(userId);
 
-        // Insert first (INIT) then call engine: the task lifecycle starts at "user submission"; engine-accept failures also leave a trace.
+        // The task lifecycle starts at "user submission": the row goes in first (INIT) and waits for DispatchRetryLoop.
         // Oversized url is rejected at the entry by @Size(max=1024); no truncation here so the hash shares the same source as the stored value.
         DubbingKind kind = guessKind(url);
         DubbingTaskDO task = new DubbingTaskDO();
@@ -110,11 +115,14 @@ public class DubbingService {
         task.setUrlHash(DigestUtils.md5DigestAsHex(url.getBytes(StandardCharsets.UTF_8)));
         task.setKind(kind.getCode());
         task.setStatus(DubbingTaskStatus.INIT.getCode());
-        task.setStageIndex(0);
-        task.setStageTotal(kind.getStageTotal());
+        task.setStepIndex(0);
+        task.setStepTotal(kind.getStepTotal());
         task.setConfigSnapshot(grant.getSnapshot());
         task.setCallbackToken(UTools.randomUUID());
+        return new SubmitTaskResp(String.valueOf(insertOrReuse(userId, task)));
+    }
 
+    private Long insertOrReuse(Long userId, DubbingTaskDO task) {
         try {
             // Idempotency by unique-key fallback, no check-then-insert (concurrency window): one row per user+url for life
             mapper.insert(task);
@@ -128,30 +136,11 @@ public class DubbingService {
                 // key hit but row missing = out-of-model anomaly (same policy as TranscribeRecordService)
                 throw new AurisException(CommonErrorCode.INTERNAL_ERROR);
             }
-            return new SubmitTaskResp(String.valueOf(existed.getId()));
+            return existed.getId();
         }
-        try {
-            Map<String, Object> body = new HashMap<>();
-            body.put("url", url);
-            body.put("byok", grant.getEngineByok());
-            body.put("callback_url", dubbingProperties.getCallbackUrl() + "/internal/dubbing/event?token=" + task.getCallbackToken());
-
-            EngineResp<JsonNode> result = callEngine(() -> engineSubmit.post()
-                    .uri(URL_DUB_SUBMIT)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(body)
-                    .retrieve()
-                    .body(new ParameterizedTypeReference<>() {
-                    }));
-            task.setEngineTaskId(result.getData().get("task_id").asText());
-        } catch (AurisException e) {
-            task.setStatus(DubbingTaskStatus.FAILED.getCode());
-            task.setErrorMsg(truncate(e.getMsg()));
-            mapper.updateById(task);
-            throw e;
-        }
+        task.setEngineTaskId(String.valueOf(task.getId()));
         mapper.updateById(task);
-        return new SubmitTaskResp(String.valueOf(task.getId()));
+        return task.getId();
     }
 
     public DubbingTaskResp getTask(Long userId, Long id) {
@@ -159,71 +148,101 @@ public class DubbingService {
         if (task == null) {
             throw new AurisException(AIErrorCode.TASK_NOT_FOUND);
         }
-        if (DubbingTaskStatus.isTerminal(task.getStatus())) {
-            return to(task);   // terminal states served from DB, no engine call
-        }
-        if (task.getStatus() == DubbingTaskStatus.INIT.getCode() && task.getEngineTaskId() == null) {
-            // Orphan from an interrupted submit (process crash after the engine call etc.): backfill terminal state, better than forever-INIT
-            task.setStatus(DubbingTaskStatus.FAILED.getCode());
-            task.setErrorMsg("Aborted at submission (engine did not accept)");
-            mapper.updateById(task);
-            return to(task);
-        }
-
-        DubTaskDTO data;
-        try {
-            EngineResp<DubTaskDTO> result = callEngine(() -> enginePoll.get()
-                    .uri(URL_DUB_TASK_GET + task.getEngineTaskId())
-                    .retrieve()
-                    .body(new ParameterizedTypeReference<>() {
-                    }));
-            data = result.getData();
-        } catch (AurisException e) {
-            // Engine TTL expired / restarted and lost the in-memory task → mark failed locally; don't let it run forever
-            if (Objects.equals(e.getCode(), AIErrorCode.TASK_NOT_FOUND.getCode())) {
-                task.setStatus(DubbingTaskStatus.FAILED.getCode());
-                task.setErrorMsg("Engine task lost (expired or restarted)");
-                mapper.updateById(task);
+        if (!DubbingTaskStatus.isTerminal(task.getStatus()) && task.getEngineInstanceId() != null) {
+            // 已派在跑:按归属实例拉一次快照(进度条跟着走);INIT(未派)没有可拉的
+            DubTaskDTO data = pollOwned(task);
+            if (data != null) {
+                applyEngineSnapshot(task, data);
             }
-            throw e;
         }
-        applyEngineSnapshot(task, data);   // 与回调(推)共用同一回写:守卫、stage 只升不降
+        // 连接失败 / 404 → 返回 DB 快照,不标 FAILED(多实例下"这台不认识这个任务"是瞬态;真相在回调 / 租约)
         return to(task);
     }
 
+    /**
+     * Poll the instance that holds this task (absolute URI overrides the fixed base url). Any failure -> null:
+     * the DB snapshot is still a valid answer, and the lease mechanism owns "is it dead".
+     */
+    private DubTaskDTO pollOwned(DubbingTaskDO task) {
+        EngineInstanceDO inst = registry.find(task.getEngineInstanceId());
+        if (inst == null) {
+            return null;
+        }
+        URI uri = URI.create("http://" + inst.getHost() + ":" + inst.getPort() + URL_DUB_TASK_GET + task.getEngineTaskId());
+        try {
+            EngineResp<DubTaskDTO> r = callEngine(() -> enginePoll.get().uri(uri).retrieve()
+                    .body(new ParameterizedTypeReference<>() {
+                    }));
+            return r.getData();
+        } catch (AurisException e) {
+            return null;
+        }
+    }
 
+    /**
+     * Shared write-back for poll (pull) and callback (push): directed UPDATEs, terminal guard + epoch fence live in
+     * the WHERE clause. Read-modify-write (updateById) would let two concurrent writers bypass the guard; here the
+     * database decides, and rows != 1 simply means "not the current truth".
+     */
     boolean applyEngineSnapshot(DubbingTaskDO task, DubTaskDTO data) {
         if (DubbingTaskStatus.isTerminal(task.getStatus())) {
             return false;
         }
-        int st = data.getStatus() == null ? DubbingTaskStatus.RUNNING.getCode() : data.getStatus();   // engine oddity fallback: treat as running
-        if (st == DubbingTaskStatus.COMPLETED.getCode()) {
+        Integer epoch = data.getEpoch();
+        if (epoch == null || task.getLeaseEpoch() == null || !epoch.equals(task.getLeaseEpoch())) {
+            log.info("stale epoch event ignored: id={} event_epoch={} current={}", task.getId(), epoch, task.getLeaseEpoch());
+            return false;   // 旧实例晚到的任何事件:丢弃(engine 每次回调必带 epoch)
+        }
+        int statusCode = data.getStatus() == null ? DubbingTaskStatus.RUNNING.getCode() : data.getStatus();   // engine oddity fallback: treat as running
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        int rows;
+        int step = Math.max(nz(task.getStepIndex()), nz(data.getStepIndex()));   // 只升不降
+        if (statusCode == DubbingTaskStatus.COMPLETED.getCode()) {
+            rows = mapper.markCompleted(task.getId(), epoch, data.getTitle(), data.getAudioBytes(), now);
+        } else if (statusCode == DubbingTaskStatus.FAILED.getCode()) {
+            rows = mapper.markFailed(task.getId(), epoch, truncate(data.getError()), now);
+        } else {
+            rows = mapper.advanceProgress(task.getId(), epoch, step, data.getStepTotal(), data.getTitle(), data.getKind(), now);
+        }
+        if (rows != 1) {
+            return false;   // 已终态 / 旧 epoch / 被别人先写:以 DB 为准
+        }
+        // 把传入的 DO 按 data 同步一份,供 to(task) 返回——不再 updateById
+        task.setUpdatedAt(now);
+        if (statusCode == DubbingTaskStatus.COMPLETED.getCode()) {
             task.setStatus(DubbingTaskStatus.COMPLETED.getCode());
-            task.setTitle(data.getTitle());
+            if (data.getTitle() != null) {
+                task.setTitle(data.getTitle());
+            }
             task.setAudioBytes(data.getAudioBytes());
-            task.setStageIndex(data.getStageTotal());
-        } else if (st == DubbingTaskStatus.FAILED.getCode()) {
+            if (data.getStepTotal() != null && data.getStepTotal() > 0) {
+                task.setStepTotal(data.getStepTotal());
+            }
+            task.setStepIndex(task.getStepTotal());
+            task.setLeaseExpiresAt(null);
+        } else if (statusCode == DubbingTaskStatus.FAILED.getCode()) {
             task.setStatus(DubbingTaskStatus.FAILED.getCode());
             task.setErrorMsg(truncate(data.getError()));
+            task.setLeaseExpiresAt(null);
         } else {
-            task.setStatus(DubbingTaskStatus.RUNNING.getCode());   // INIT/RUNNING: mark running on first poll, advance stage
-            task.setStageIndex(Math.max(nz(task.getStageIndex()), nz(data.getStageIndex())));   // 只升不降
+            task.setStatus(DubbingTaskStatus.RUNNING.getCode());
+            task.setStepIndex(step);
+            if (data.getTitle() != null && task.getTitle() == null) {
+                task.setTitle(data.getTitle());   // title exists once download finishes, backfill early
+            }
+            if (data.getStepTotal() != null && data.getStepTotal() > 0) {
+                task.setStepTotal(data.getStepTotal());   // step_total defers to engine (corrects the coarse guess)
+            }
+            if (data.getKind() != null && !data.getKind().isBlank()) {
+                task.setKind(data.getKind());
+            }
         }
-        if (data.getTitle() != null && task.getTitle() == null) {
-            task.setTitle(data.getTitle());   // title exists once download finishes, backfill early
-        }
-        if (data.getStageTotal() != null && data.getStageTotal() > 0) {
-            task.setStageTotal(data.getStageTotal());   // stage_total defers to engine (corrects the coarse guess)
-        }
-        if (data.getKind() != null && !data.getKind().isBlank()) {
-            task.setKind(data.getKind());
-        }
-        task.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));   // 显式写:不写就冻在创建时间(P12-D7)
-        mapper.updateById(task);
         return true;
     }
 
-    /** 回调入口(推):token 定位行 = 鉴权(capability URL)。查无 → 404,无 token / 错 token / 任务不存在不区分。 */
+    /**
+     * 回调入口(推):token 定位行 = 鉴权(capability URL)。查无 → 404,无 token / 错 token / 任务不存在不区分。
+     */
     public void onEngineEvent(String token, DubTaskDTO data) {
         DubbingTaskDO task = StringUtils.hasText(token)
                 ? mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery()
@@ -234,7 +253,41 @@ public class DubbingService {
             throw new AurisException(AIErrorCode.TASK_NOT_FOUND);
         }
         boolean applied = applyEngineSnapshot(task, data);
-        log.info("engine event: id={} status={} stage={} applied={}", task.getId(), data.getStatus(), data.getStageIndex(), applied);
+        log.info("engine event: id={} status={} step={} epoch={} applied={}", task.getId(), data.getStatus(),
+                data.getStepIndex(), data.getEpoch(), applied);
+    }
+
+    /**
+     * 续租(任务心跳):token 定位行 = 鉴权(capability URL,回调同款)。
+     * 返回 null = 派代次不是当前(controller 回 409,engine 让位);空 Map = token 查无行(404,engine 不必再试)。
+     * fence 在 renewLease 的 WHERE 里:返回 0 行同样算让位(终态了 / 租约刚被翻)。
+     * 这里不判"超时"——超时重派是 LeaseScanner 的事,心跳只负责续租和记录进度。
+     */
+    public Map<String, Object> onEngineHeartbeat(String token, Integer epoch, String step, int done, int total) {
+        if (!StringUtils.hasText(token)) {
+            return Map.of();     // 和回调同一纪律:空 token 不进 SQL
+        }
+        DubbingTaskDO task = mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery()
+                .eq(DubbingTaskDO::getCallbackToken, token)
+                .last("LIMIT 1"));
+        if (task == null) {
+            return Map.of();     // 任务被用户删了:engine 不必再试
+        }
+        if (epoch == null || task.getLeaseEpoch() == null || !epoch.equals(task.getLeaseEpoch())) {
+            log.info("heartbeat rejected (stale epoch): id={} event_epoch={} current={}", task.getId(), epoch, task.getLeaseEpoch());
+            return null;
+        }
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        LocalDateTime until = now.plusSeconds(dubbingProperties.getLeaseTtlS());
+        Map<String, Object> progress = new LinkedHashMap<>();    // step 可能为 null,Map.of 不收 null
+        progress.put("step", step);
+        progress.put("units_done", done);
+        progress.put("units_total", total);
+        int rows = mapper.renewLease(task.getId(), epoch, until, now, JsonUtils.toJson(progress));
+        if (rows != 1) {
+            return null;         // 终态了 / 租约刚被翻:以 DB 为准
+        }
+        return Map.of("lease_expires_at", until.toString());
     }
 
     private static int nz(Integer i) {
@@ -261,6 +314,58 @@ public class DubbingService {
         }
         // Artifact cleanup is engine TTL's job (Java is unaware of engine files)
     }
+
+    // ------------------------------------------------------------------ dispatch (P13-D2 step 4)
+
+    /**
+     * 派单:绝对 URI 覆盖 RestClient 的 baseUrl;grant 每次重新签发,不落盘
+     */
+    public boolean dispatch(EngineInstanceDO inst, Long id, int epoch) {
+        DubbingTaskDO task = mapper.selectById(id);
+        DubbingGrant grant;
+        try {
+            grant = byokService.resolveForDubbing(task.getUserId());
+        } catch (AurisException e) {
+            // BYOK 被删 / 失效:任务没救,别无限重派
+            mapper.update(null, Wrappers.<DubbingTaskDO>lambdaUpdate().eq(DubbingTaskDO::getId, id)
+                    .set(DubbingTaskDO::getStatus, DubbingTaskStatus.FAILED.getCode())
+                    .set(DubbingTaskDO::getErrorMsg, truncate(e.getMsg()))
+                    .set(DubbingTaskDO::getLeaseExpiresAt, null));
+            return true;
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("task_id", String.valueOf(id));
+        body.put("url", task.getUrl());
+        body.put("kind", task.getKind());
+        body.put("epoch", epoch);
+        body.put("byok", grant.getEngineByok());
+        body.put("callback_url", dubbingProperties.getCallbackUrl() + "/internal/dubbing/event?token=" + task.getCallbackToken());
+        URI uri = URI.create("http://" + inst.getHost() + ":" + inst.getPort() + "/v1/dubbing/task/dispatch");
+        try {
+            engineSubmit.post().uri(uri)
+                    .headers(h -> {   // 和注册 / 心跳同一条鉴权规则:engine 配了口令就带上
+                        String token = dubbingProperties.getInternalToken();
+                        if (token != null && !token.isBlank()) {
+                            h.set("X-Internal-Token", token);
+                        }
+                    })
+                    .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toBodilessEntity();
+            return true;
+        } catch (RestClientResponseException e) {
+            if (e.getStatusCode().value() == 503) {
+                log.info("engine {} busy, task {} requeued", inst.getInstanceId(), id);
+                return false;
+            }
+            log.error("dispatch to {} failed {}: {}", inst.getInstanceId(), e.getStatusCode().value(), engineClient.extractDetail(e));
+            return false;
+        } catch (ResourceAccessException e) {
+            // 连接拒绝 / 超时:实例可能刚死,等心跳把它标 STALE
+            log.warn("engine {} unreachable, task {} requeued", inst.getInstanceId(), id);
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------ assets
 
     /**
      * Asset streaming proxy (D6): verify ownership + terminal state, then forward to engine, Range/Content-Type passthrough —
@@ -298,7 +403,6 @@ public class DubbingService {
                 });
     }
 
-
     /**
      * Presigned url issuing (D8): Java goes from "proxying bytes" to "issuing credentials";
      * the browser connects to object storage directly. Pure local computation (SigV4),
@@ -312,7 +416,6 @@ public class DubbingService {
         if (task == null || task.getStatus() != DubbingTaskStatus.COMPLETED.getCode() || task.getEngineTaskId() == null) {
             throw new AurisException(AIErrorCode.TASK_NOT_FOUND);
         }
-
         // map kind to artifact name by task form: video tasks have output.mp4/dub.srt, audio only narration.mp3
         boolean video = DubbingKind.VIDEO.getCode().equals(task.getKind());
         String name = null;
@@ -328,7 +431,6 @@ public class DubbingService {
         if (name == null) {
             throw new AurisException(AIErrorCode.TASK_NOT_FOUND);   // form mismatch, 404 without leaking existence
         }
-
         String key = "dubbing/" + task.getEngineTaskId() + "/" + name;
         var presigned = s3Presigner.presignGetObject(GetObjectPresignRequest.builder()
                 .signatureDuration(storageProperties.getPresignExpire())
@@ -375,8 +477,8 @@ public class DubbingService {
         r.setUrl(t.getUrl());
         r.setKind(t.getKind());
         r.setStatus(DubbingTaskStatus.of(t.getStatus()).name().toLowerCase());
-        r.setStageIndex(t.getStageIndex());
-        r.setStageTotal(t.getStageTotal());
+        r.setStepIndex(t.getStepIndex());
+        r.setStepTotal(t.getStepTotal());
         r.setAudioBytes(t.getAudioBytes());
         r.setError(t.getErrorMsg());
         r.setConfigSnapshot(t.getConfigSnapshot());

@@ -1,4 +1,4 @@
-"""Translate stage: English segment list -> Chinese segment list.
+"""Translate step: English segment list -> Chinese segment list.
 
 Chinese sources pass through (_is_mostly_cjk); English sources go batch-numbered translation:
 batch failure degrades to per-segment; segment retry exhaustion propagates up (pipeline turns it into FAILED).
@@ -281,12 +281,12 @@ async def _translate_batch_seg(items: list[str], batch: list[tuple[int, str]],
 
 
 async def translate(units: list[str], *, endpoint: LlmEndpoint | None = None) -> list[str]:
-    """Stage entry: English segment list -> Chinese segment list.
+    """Step entry: English segment list -> Chinese segment list.
 
     Chinese sources pass through; English go batch translation, batch failure degrades per-segment, segment exhaustion propagates.
     Returned list length matches input, aligned by global segment number.
 
-    stage 入口:英文分段列表 → 中文分段列表。中文源直通;英文走批量翻译,批失败降级逐段,段耗尽向上传播。
+    step 入口:英文分段列表 → 中文分段列表。中文源直通;英文走批量翻译,批失败降级逐段,段耗尽向上传播。
     返回列表与输入等长,按全局段号对齐。
     """
     if _is_mostly_cjk(units):

@@ -8,7 +8,7 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import {
   listDubbing, getDubbing, submitDubbing, deleteDubbing, fetchAssetUrl, downloadSubtitle,
-  stagesFor, type DubbingTask,
+  stepsFor, type DubbingTask,
 } from '../services/dubbing'
 import { fmtUtc, ApiError } from '../services/api'
 
@@ -59,7 +59,7 @@ async function tick() {
   for (const t of fresh) {
     if (!t) continue
     const i = tasks.value.findIndex(x => x.id === t.id)
-    if (i >= 0) tasks.value[i] = t   // 整行替换:status/stageIndex/error 一起刷
+    if (i >= 0) tasks.value[i] = t   // 整行替换:status/stepIndex/error 一起刷
   }
   if (inFlightIds().length === 0) stopTicking()
 }
@@ -212,25 +212,25 @@ function fmtBytes(n: number | null): string {
           <p class="text-xs text-gray-400 mt-0.5 truncate">{{ t.url }} · {{ fmtBytes(t.audioBytes) }} · {{ fmtUtc(t.createdAt) }}</p>
         </div>
         <span class="text-xs px-2 py-1 rounded font-medium shrink-0" :class="statusBadge(t.status).cls">
-          {{ statusBadge(t.status).text }}{{ inFlight(t) ? ` ${t.stageIndex}/${t.stageTotal}` : '' }}
+          {{ statusBadge(t.status).text }}{{ inFlight(t) ? ` ${t.stepIndex}/${t.stepTotal}` : '' }}
         </span>
       </div>
 
-      <!-- in-flight: progress bar + stage lights (steps by kind, capped by stageTotal) -->
+      <!-- in-flight: progress bar + step lights (steps by kind, capped by stepTotal) -->
       <template v-if="inFlight(t)">
         <div class="h-1.5 bg-gray-100 rounded-full overflow-hidden">
           <div class="h-full bg-blue-500 rounded-full transition-all duration-1000"
-               :style="{ width: `${Math.min(t.stageIndex, t.stageTotal) / t.stageTotal * 100}%` }" />
+               :style="{ width: `${Math.min(t.stepIndex, t.stepTotal) / t.stepTotal * 100}%` }" />
         </div>
         <div class="flex flex-wrap gap-1.5">
           <span
-            v-for="(s, i) in stagesFor(t.kind).slice(0, t.stageTotal)"
+            v-for="(s, i) in stepsFor(t.kind).slice(0, t.stepTotal)"
             :key="s.key"
             class="text-[11px] px-2 py-0.5 rounded-full"
-            :class="i < t.stageIndex ? 'bg-blue-50 text-blue-500' : i === t.stageIndex ? 'bg-amber-50 text-amber-600 animate-pulse' : 'bg-gray-100 text-gray-400'"
-          >{{ i < t.stageIndex ? '✓ ' : i === t.stageIndex ? '● ' : '' }}{{ s.label }}</span>
+            :class="i < t.stepIndex ? 'bg-blue-50 text-blue-500' : i === t.stepIndex ? 'bg-amber-50 text-amber-600 animate-pulse' : 'bg-gray-100 text-gray-400'"
+          >{{ i < t.stepIndex ? '✓ ' : i === t.stepIndex ? '● ' : '' }}{{ s.label }}</span>
         </div>
-        <p class="text-xs text-gray-400">中断自动断点续跑(引擎 stage 级检查点)</p>
+        <p class="text-xs text-gray-400">中断自动断点续跑(引擎 step 级检查点)</p>
       </template>
 
       <!-- failed: error + resubmit -->
