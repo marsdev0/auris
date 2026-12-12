@@ -57,7 +57,6 @@ public class DispatchRetryLoop {
             }
             if (!registry.decSlots(inst.getInstanceId())) {
                 mapper.releaseToInit(id, epoch);
-                registry.incSlots(inst.getInstanceId());
                 continue;
             }
             try {
@@ -65,6 +64,7 @@ public class DispatchRetryLoop {
             } catch (RejectedExecutionException e) {
                 log.warn("dispatch executor saturated, requeue task {} and stop current round", id);
                 mapper.releaseToInit(id, epoch);
+                registry.incSlots(inst.getInstanceId());
                 return;
             }
         }
@@ -74,12 +74,14 @@ public class DispatchRetryLoop {
         try {
             if (!dubbingService.dispatch(inst, id, epoch)) {
                 mapper.releaseToInit(id, epoch);
+                registry.incSlots(inst.getInstanceId());
                 return;
             }
             mapper.markDispatched(id, inst.getInstanceId(), epoch);
         } catch (Exception t) {
             log.error("dispatch task {} to {} unexpected error", id, inst.getInstanceId(), t);
             mapper.releaseToInit(id, epoch);
+            registry.incSlots(inst.getInstanceId());
         }
     }
 }

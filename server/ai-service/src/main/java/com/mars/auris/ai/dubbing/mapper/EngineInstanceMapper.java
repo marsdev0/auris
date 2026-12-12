@@ -6,6 +6,8 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Update;
 
+import java.time.LocalDateTime;
+
 /**
  * @author geyan
  * @date 2026/12/6
@@ -18,4 +20,9 @@ public interface EngineInstanceMapper extends BaseMapper<EngineInstanceDO> {
 
     @Update("UPDATE engine_instance SET slots_free = slots_free + 1 WHERE id = #{id}")
     int incSlots(@Param("id") String id);
+
+    @Update("UPDATE engine_instance SET slots_free = #{slotsFree}, heartbeat_at = #{heartbeatAt} WHERE id = #{id}")
+    int updateHeartbeat(@Param("id") String id,
+                        @Param("slotsFree") int slotsFree,
+                        @Param("heartbeatAt") LocalDateTime heartbeatAt);
 }

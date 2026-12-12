@@ -1,6 +1,6 @@
 """实例注册与心跳(P13-D2 步骤 3、5)。
 
-启动即注册,之后每 HEARTBEAT_S 上报 running / slots_free;心跳 404 = ai 重启丢了表 → 重注册;ai 不可达只 warning——
+启动即注册,之后每 HEARTBEAT_S 上报 running / slots_free;心跳 404 = 控制面没有本实例的行(engine_instance 在 MySQL、ai 侧 InstanceRegistry 无缓存,ai 重启不会丢行;404 只在行被删 / 库重建时出现)→ 下一轮重注册把行建回来;ai 不可达只 warning——
 engine 照跑,只是不被派新单。CONTROL_BASE_URL 由 main.py 检查:没配是配置错误,报错、不起这个循环。
 任务心跳走 capability URL(callback_url 把 /event 换成 /heartbeat),token 即鉴权。engine 不决定谁跑什么:
 那是控制面的事(engine_instance 表);这里只有 HTTP 客户端,没有 DB、没有消息队列。
@@ -61,7 +61,8 @@ async def register_loop() -> None:
                                 "running": running,
                                 "slots_free": max(DUB.MAX_CONCURRENT_TASKS - running, 0)})
             if r.status_code == 404:
-                # 控制层重启，下一轮重新注册
+                # 控制面没有本实例的行(行被删 / 库重建;ai 重启不会丢行——表在 MySQL、ai 侧无缓存)
+                # 下一轮重注册, 把行建回来
                 registered = False
         except Exception as e:
             logger.warning(f"instance heartbeat failed: {e!r}")

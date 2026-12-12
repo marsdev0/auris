@@ -30,7 +30,7 @@ public class InstanceRegistry {
         EngineInstanceDO row = mapper.selectById(req.getInstanceId());
         if (row == null) {
             if (req.getSlotsFree() == null) {
-                req.setSlotsFree(req.getCapacity());   // 表默认 0:不补的话第一次心跳之前这个实例不可派
+                req.setSlotsFree(req.getCapacity());
             }
             req.setHeartbeatAt(nowUtc());
             mapper.insert(req);
@@ -41,19 +41,16 @@ public class InstanceRegistry {
         row.setCapacity(req.getCapacity());
         row.setVersion(req.getVersion());
         row.setHeartbeatAt(nowUtc());
-        if ("STALE".equals(row.getStatus())) {
-            row.setStatus("NORMAL");
-        }
         mapper.updateById(row);
     }
 
-    public boolean heartbeat(String id, int running, int slotsFree) {  // 返回 false = 不认识的实例(engine 应重注册)
+    public boolean heartbeat(String id, int slotsFree) {
         EngineInstanceDO row = mapper.selectById(id);
-        if (row == null) return false;
-        mapper.update(null, Wrappers.<EngineInstanceDO>lambdaUpdate()
-                .eq(EngineInstanceDO::getInstanceId, id)
-                .set(EngineInstanceDO::getSlotsFree, slotsFree)
-                .set(EngineInstanceDO::getHeartbeatAt, nowUtc()));
+        if (row == null) {
+            // 表中没有该行，需要重新注册
+            return false;
+        }
+        mapper.updateHeartbeat(id, slotsFree, nowUtc());
         return true;
     }
 
@@ -68,7 +65,7 @@ public class InstanceRegistry {
     }
 
     public boolean decSlots(String instanceId) {
-        return mapper.decSlots(instanceId) == 1;   // false = 刚被别人填满(乐观扣槽,引擎的 503 是最终权威)
+        return mapper.decSlots(instanceId) == 1;
     }
 
     public void incSlots(String instanceId) {
@@ -79,7 +76,6 @@ public class InstanceRegistry {
         return mapper.selectById(instanceId);
     }
 
-    /** 隔离:pick 不再选它,在途任务照跑(验收场景 6)。心跳照常,所以不会被判 STALE。 */
     public void isolate(String instanceId) {
         setStatus(instanceId, "ISOLATED");
     }

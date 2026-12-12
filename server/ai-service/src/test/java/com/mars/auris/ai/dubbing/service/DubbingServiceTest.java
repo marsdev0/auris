@@ -73,7 +73,7 @@ class DubbingServiceTest {
     @Mock
     private DubbingTaskMapper mapper;
     @Mock
-    private RestClient engineSubmit;
+    private RestClient engineDispatch;
     @Mock
     private RestClient enginePoll;
     @Mock
@@ -107,7 +107,7 @@ class DubbingServiceTest {
                 () -> dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3"));
         assertEquals(AIErrorCode.MODEL_CONFIG_REQUIRED.getCode(), ex.getCode());
         verify(mapper, never()).insert(any(DubbingTaskDO.class));
-        verifyNoInteractions(engineSubmit);
+        verifyNoInteractions(engineDispatch);
     }
 
     // ========== happy path (P13-D2): submit only lands the INIT row; dispatch is the loop's job ==========
@@ -121,7 +121,7 @@ class DubbingServiceTest {
         }).when(mapper).insert(any(DubbingTaskDO.class));
         SubmitTaskResp resp = dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3");
         assertEquals("123", resp.getRecordId());
-        verifyNoInteractions(engineSubmit);   // never calls the engine here
+        verifyNoInteractions(engineDispatch);   // never calls the engine here
         ArgumentCaptor<DubbingTaskDO> insertCaptor = ArgumentCaptor.forClass(DubbingTaskDO.class);
         verify(mapper).insert(insertCaptor.capture());
         DubbingTaskDO row = insertCaptor.getValue();
@@ -146,7 +146,7 @@ class DubbingServiceTest {
         when(mapper.selectOne(any())).thenReturn(existing);
         SubmitTaskResp resp = dubbingService.submitUrl(USER_ID, "https://example.com/ep.mp3");
         assertEquals("888", resp.getRecordId());
-        verifyNoInteractions(engineSubmit);
+        verifyNoInteractions(engineDispatch);
     }
 
     // ========== dispatch (P13-D2 step 4): byok travels by reference on the inner-network hop ==========
@@ -159,7 +159,7 @@ class DubbingServiceTest {
         when(dubbingProperties.getCallbackUrl()).thenReturn("http://ai:8081");
         RestClient.RequestBodyUriSpec uriSpec = mock(RestClient.RequestBodyUriSpec.class);
         RestClient.RequestBodySpec bodySpec = mock(RestClient.RequestBodySpec.class);
-        when(engineSubmit.post()).thenReturn(uriSpec);
+        when(engineDispatch.post()).thenReturn(uriSpec);
         when(uriSpec.uri(any(URI.class))).thenReturn(bodySpec);
         when(bodySpec.headers(any())).thenReturn(bodySpec);
         when(bodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(bodySpec);
@@ -203,7 +203,7 @@ class DubbingServiceTest {
                 .thenThrow(new AurisException(AIErrorCode.MODEL_CONFIG_REQUIRED, "missing"));
         assertTrue(dubbingService.dispatch(inst(), 1L, 1));   // "handled": the loop must not release it back to INIT
         verify(mapper).update(isNull(), any());
-        verifyNoInteractions(engineSubmit);
+        verifyNoInteractions(engineDispatch);
     }
 
     // ========== P13-D3 callback (push): token locates the row = auth ==========
@@ -361,7 +361,7 @@ class DubbingServiceTest {
     private RestClient.RequestBodySpec mockDispatchChain() {
         RestClient.RequestBodyUriSpec uriSpec = mock(RestClient.RequestBodyUriSpec.class);
         RestClient.RequestBodySpec bodySpec = mock(RestClient.RequestBodySpec.class);
-        when(engineSubmit.post()).thenReturn(uriSpec);
+        when(engineDispatch.post()).thenReturn(uriSpec);
         when(uriSpec.uri(any(URI.class))).thenReturn(bodySpec);
         when(bodySpec.headers(any())).thenReturn(bodySpec);
         when(bodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(bodySpec);

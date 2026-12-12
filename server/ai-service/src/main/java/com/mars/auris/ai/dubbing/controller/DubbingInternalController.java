@@ -3,6 +3,8 @@ package com.mars.auris.ai.dubbing.controller;
 import com.mars.auris.ai.dubbing.config.DubbingProperties;
 import com.mars.auris.ai.dubbing.entity.EngineInstanceDO;
 import com.mars.auris.ai.dubbing.model.request.DubEventReq;
+import com.mars.auris.ai.dubbing.model.request.DubHeartbeatReq;
+import com.mars.auris.ai.dubbing.model.request.InstanceHeartbeatReq;
 import com.mars.auris.ai.dubbing.model.request.InstanceRegisterReq;
 import com.mars.auris.ai.dubbing.service.DubbingService;
 import com.mars.auris.ai.dubbing.service.InstanceRegistry;
@@ -19,7 +21,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * engine → ai 的内部入口。两套鉴权,各有理由:
@@ -57,9 +58,9 @@ public class DubbingInternalController {
      */
     @PostMapping("/heartbeat")
     public ResponseEntity<Map<String, Object>> heartbeat(@RequestParam(required = false) String token,
-                                                         @RequestBody Map<String, Object> body) {
-        Map<String, Object> resp = dubbingService.onEngineHeartbeat(token, intOf(body.get("epoch")),
-                Objects.toString(body.get("step"), null), intOf(body.get("units_done")), intOf(body.get("units_total")));
+                                                         @RequestBody DubHeartbeatReq req) {
+        Map<String, Object> resp = dubbingService.onEngineHeartbeat(
+                token, req.getEpoch(), req.getStep(), req.getUnitsDone(), req.getUnitsTotal());
         if (resp == null) {
             return ResponseEntity.status(HttpStatus.CONFLICT).build();
         }
@@ -72,7 +73,7 @@ public class DubbingInternalController {
     @PostMapping("/instance/register")
     public ResponseEntity<Void> register(@RequestHeader(value = "X-Internal-Token", required = false) String token,
                                          @RequestBody InstanceRegisterReq req) {
-        if (!internalOk(token)) {
+        if (checkToken(token)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
         EngineInstanceDO row = new EngineInstanceDO();
@@ -87,21 +88,18 @@ public class DubbingInternalController {
 
     @PostMapping("/instance/heartbeat")
     public ResponseEntity<Void> instHeartbeat(@RequestHeader(value = "X-Internal-Token", required = false) String token,
-                                              @RequestBody Map<String, Object> body) {
-        if (!internalOk(token)) {
+                                              @RequestBody InstanceHeartbeatReq req) {
+        if (checkToken(token)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
-        boolean ok = registry.heartbeat((String) body.get("instance_id"),
-                ((Number) body.getOrDefault("running", 0)).intValue(),
-                ((Number) body.getOrDefault("slots_free", 0)).intValue());
-        return ok ? ResponseEntity.ok().build() : ResponseEntity.notFound().build();   // 404 → engine 重注册
+        boolean ok = registry.heartbeat(req.getInstanceId(), req.getSlotsFree());
+        return ok ? ResponseEntity.ok().build() : ResponseEntity.notFound().build();
     }
 
-    /** 隔离:pick 不再选它,在途任务照跑(验收场景 6)。 */
     @PostMapping("/instance/{id}/isolate")
     public ResponseEntity<Void> isolate(@RequestHeader(value = "X-Internal-Token", required = false) String token,
                                         @PathVariable String id) {
-        if (!internalOk(token)) {
+        if (checkToken(token)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
         registry.isolate(id);
@@ -111,20 +109,16 @@ public class DubbingInternalController {
     @PostMapping("/instance/{id}/restore")
     public ResponseEntity<Void> restore(@RequestHeader(value = "X-Internal-Token", required = false) String token,
                                         @PathVariable String id) {
-        if (!internalOk(token)) {
+        if (checkToken(token)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
         registry.restore(id);
         return ResponseEntity.ok().build();
     }
 
-    private static int intOf(Object o) {
-        return o instanceof Number n ? n.intValue() : 0;
-    }
-
-    private boolean internalOk(String token) {
-        return props.getInternalToken() == null
-                || props.getInternalToken().isBlank()
-                || props.getInternalToken().equals(token);
+    private boolean checkToken(String token) {
+        return props.getInternalToken() != null
+                && !props.getInternalToken().isBlank()
+                && !props.getInternalToken().equals(token);
     }
 }

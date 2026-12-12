@@ -304,7 +304,6 @@ public class DubbingService {
         try {
             grant = byokService.resolveForDubbing(task.getUserId());
         } catch (AurisException e) {
-            // BYOK 被删 / 失效:任务没救,别无限重派
             mapper.update(null, Wrappers.<DubbingTaskDO>lambdaUpdate().eq(DubbingTaskDO::getId, id).set(DubbingTaskDO::getStatus, DubbingTaskStatus.FAILED.getCode()).set(DubbingTaskDO::getErrorMsg, truncate(e.getMsg())).set(DubbingTaskDO::getLeaseExpiresAt, null));
             return true;
         }
@@ -317,7 +316,7 @@ public class DubbingService {
         body.put("callback_url", dubbingProperties.getCallbackUrl() + "/internal/dubbing/event?token=" + task.getCallbackToken());
         URI uri = URI.create("http://" + inst.getHost() + ":" + inst.getPort() + "/v1/dubbing/task/dispatch");
         try {
-            engineDispatch.post().uri(uri).headers(h -> {   // 和注册 / 心跳同一条鉴权规则:engine 配了口令就带上
+            engineDispatch.post().uri(uri).headers(h -> {
                 String token = dubbingProperties.getInternalToken();
                 if (token != null && !token.isBlank()) {
                     h.set("X-Internal-Token", token);
@@ -332,7 +331,6 @@ public class DubbingService {
             log.error("dispatch to {} failed {}: {}", inst.getInstanceId(), e.getStatusCode().value(), engineClient.extractDetail(e));
             return false;
         } catch (ResourceAccessException e) {
-            // 连接拒绝 / 超时:实例可能刚死,等心跳把它标 STALE
             log.warn("engine {} unreachable, task {} requeued", inst.getInstanceId(), id);
             return false;
         }
