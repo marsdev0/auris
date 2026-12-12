@@ -7,12 +7,15 @@ import com.mars.auris.ai.dubbing.service.DubbingService;
 import com.mars.auris.ai.dubbing.service.InstanceRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * @author geyan
@@ -30,9 +33,11 @@ public class DispatchRetryLoop {
     private DubbingService dubbingService;
     @Autowired
     private DubbingProperties props;
+    @Autowired
+    @Qualifier("dubbingDispatchExecutor")
+    private Executor dispatchExecutor;
 
 
-    // 2 s 一轮:提交后两秒内派出。30 s 一轮会让每个新任务白等半分钟(idx_status_lease 上的查询很便宜)
     @Scheduled(fixedDelayString = "${dubbing.dispatch-interval-ms:2000}")
     public void dispatchPending() {
         List<Long> ids = mapper.selectInitIds(50, props.getMaxAttempt());
@@ -46,16 +51,35 @@ public class DispatchRetryLoop {
                 log.info("claim: 0 rows, task {} already taken by another ai instance", id);
                 continue;
             }
-            int epoch = mapper.leaseEpochOf(id);
-            if (!registry.decSlots(inst.getInstanceId())) {              // 刚被别的派单填满:放回 INIT,下轮换家
-                mapper.releaseToInit(id, epoch);
+            Integer epoch = mapper.leaseEpochOf(id);
+            if (epoch == null) {
                 continue;
             }
+            if (!registry.decSlots(inst.getInstanceId())) {
+                mapper.releaseToInit(id, epoch);
+                registry.incSlots(inst.getInstanceId());
+                continue;
+            }
+            try {
+                dispatchExecutor.execute(() -> doDispatch(inst, id, epoch));
+            } catch (RejectedExecutionException e) {
+                log.warn("dispatch executor saturated, requeue task {} and stop current round", id);
+                mapper.releaseToInit(id, epoch);
+                return;
+            }
+        }
+    }
+
+    private void doDispatch(EngineInstanceDO inst, Long id, int epoch) {
+        try {
             if (!dubbingService.dispatch(inst, id, epoch)) {
                 mapper.releaseToInit(id, epoch);
-                continue;
+                return;
             }
             mapper.markDispatched(id, inst.getInstanceId(), epoch);
+        } catch (Exception t) {
+            log.error("dispatch task {} to {} unexpected error", id, inst.getInstanceId(), t);
+            mapper.releaseToInit(id, epoch);
         }
     }
 }

@@ -50,13 +50,7 @@ import java.time.ZoneOffset;
 import java.util.*;
 import java.util.function.Supplier;
 
-/**
- * Dubbing task orchestration (D6/D8 + P13-D2). MySQL is the authoritative task state; the engine is an execution
- * detail. Submit only inserts the INIT row — dispatch is {@link com.mars.auris.ai.dubbing.schedule.DispatchRetryLoop}'s
- * job (claim -> pick -> REST dispatch, the epoch doubles as fencing token). Progress arrives by polling the owning
- * instance and by heartbeat; terminal state by callback. A dead instance is detected by lease expiry
- * ({@link com.mars.auris.ai.dubbing.schedule.LeaseScanner}), never by a constant timeout.
- */
+
 @Slf4j
 @Service
 public class DubbingService {
@@ -69,8 +63,8 @@ public class DubbingService {
     private static final Set<String> VIDEO_EXT = Set.of(".mp4", ".mkv", ".webm", ".mov");
 
     @Autowired
-    @Qualifier("engineSubmit")
-    private RestClient engineSubmit;
+    @Qualifier("engineDispatch")
+    private RestClient engineDispatch;
 
     @Autowired
     @Qualifier("enginePoll")
@@ -128,10 +122,7 @@ public class DubbingService {
             mapper.insert(task);
         } catch (DuplicateKeyException e) {
             // uk_user_url_hash hit -> query back and reuse the existing row (in-flight = idempotent return; terminal = reuse, no resubmit)
-            DubbingTaskDO existed = mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery()
-                    .eq(DubbingTaskDO::getUserId, userId)
-                    .eq(DubbingTaskDO::getUrlHash, task.getUrlHash())
-                    .last("LIMIT 1"));
+            DubbingTaskDO existed = mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery().eq(DubbingTaskDO::getUserId, userId).eq(DubbingTaskDO::getUrlHash, task.getUrlHash()).last("LIMIT 1"));
             if (existed == null) {
                 // key hit but row missing = out-of-model anomaly (same policy as TranscribeRecordService)
                 throw new AurisException(CommonErrorCode.INTERNAL_ERROR);
@@ -170,9 +161,8 @@ public class DubbingService {
         }
         URI uri = URI.create("http://" + inst.getHost() + ":" + inst.getPort() + URL_DUB_TASK_GET + task.getEngineTaskId());
         try {
-            EngineResp<DubTaskDTO> r = callEngine(() -> enginePoll.get().uri(uri).retrieve()
-                    .body(new ParameterizedTypeReference<>() {
-                    }));
+            EngineResp<DubTaskDTO> r = callEngine(() -> enginePoll.get().uri(uri).retrieve().body(new ParameterizedTypeReference<>() {
+            }));
             return r.getData();
         } catch (AurisException e) {
             return null;
@@ -244,17 +234,13 @@ public class DubbingService {
      * 回调入口(推):token 定位行 = 鉴权(capability URL)。查无 → 404,无 token / 错 token / 任务不存在不区分。
      */
     public void onEngineEvent(String token, DubTaskDTO data) {
-        DubbingTaskDO task = StringUtils.hasText(token)
-                ? mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery()
-                        .eq(DubbingTaskDO::getCallbackToken, token))
-                : null;   // 空 token 不进 SQL:eq(column, null) 生成 "= NULL" 永远不命中,不如直接 404
+        DubbingTaskDO task = StringUtils.hasText(token) ? mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery().eq(DubbingTaskDO::getCallbackToken, token)) : null;   // 空 token 不进 SQL:eq(column, null) 生成 "= NULL" 永远不命中,不如直接 404
         if (task == null) {
             log.warn("engine event rejected: unknown token");
             throw new AurisException(AIErrorCode.TASK_NOT_FOUND);
         }
         boolean applied = applyEngineSnapshot(task, data);
-        log.info("engine event: id={} status={} step={} epoch={} applied={}", task.getId(), data.getStatus(),
-                data.getStepIndex(), data.getEpoch(), applied);
+        log.info("engine event: id={} status={} step={} epoch={} applied={}", task.getId(), data.getStatus(), data.getStepIndex(), data.getEpoch(), applied);
     }
 
     /**
@@ -267,9 +253,7 @@ public class DubbingService {
         if (!StringUtils.hasText(token)) {
             return Map.of();     // 和回调同一纪律:空 token 不进 SQL
         }
-        DubbingTaskDO task = mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery()
-                .eq(DubbingTaskDO::getCallbackToken, token)
-                .last("LIMIT 1"));
+        DubbingTaskDO task = mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery().eq(DubbingTaskDO::getCallbackToken, token).last("LIMIT 1"));
         if (task == null) {
             return Map.of();     // 任务被用户删了:engine 不必再试
         }
@@ -297,19 +281,13 @@ public class DubbingService {
     public PageResp<DubbingTaskResp> list(Long userId, int page, int size) {
         long p = Math.max(page, 1);
         long s = size < 1 ? 10 : Math.min(size, 50);
-        Page<DubbingTaskDO> result = mapper.selectPage(
-                new Page<>(p, s),
-                Wrappers.<DubbingTaskDO>lambdaQuery()
-                        .eq(DubbingTaskDO::getUserId, userId)
-                        .orderByDesc(DubbingTaskDO::getId));
+        Page<DubbingTaskDO> result = mapper.selectPage(new Page<>(p, s), Wrappers.<DubbingTaskDO>lambdaQuery().eq(DubbingTaskDO::getUserId, userId).orderByDesc(DubbingTaskDO::getId));
         List<DubbingTaskResp> items = result.getRecords().stream().map(DubbingService::to).toList();
         return new PageResp<>(result.getTotal(), result.getCurrent(), result.getSize(), items);
     }
 
     public void delete(Long userId, Long id) {
-        if (mapper.delete(Wrappers.<DubbingTaskDO>lambdaQuery()
-                .eq(DubbingTaskDO::getUserId, userId)
-                .eq(DubbingTaskDO::getId, id)) == 0) {
+        if (mapper.delete(Wrappers.<DubbingTaskDO>lambdaQuery().eq(DubbingTaskDO::getUserId, userId).eq(DubbingTaskDO::getId, id)) == 0) {
             throw new AurisException(AIErrorCode.TASK_NOT_FOUND);
         }
         // Artifact cleanup is engine TTL's job (Java is unaware of engine files)
@@ -327,10 +305,7 @@ public class DubbingService {
             grant = byokService.resolveForDubbing(task.getUserId());
         } catch (AurisException e) {
             // BYOK 被删 / 失效:任务没救,别无限重派
-            mapper.update(null, Wrappers.<DubbingTaskDO>lambdaUpdate().eq(DubbingTaskDO::getId, id)
-                    .set(DubbingTaskDO::getStatus, DubbingTaskStatus.FAILED.getCode())
-                    .set(DubbingTaskDO::getErrorMsg, truncate(e.getMsg()))
-                    .set(DubbingTaskDO::getLeaseExpiresAt, null));
+            mapper.update(null, Wrappers.<DubbingTaskDO>lambdaUpdate().eq(DubbingTaskDO::getId, id).set(DubbingTaskDO::getStatus, DubbingTaskStatus.FAILED.getCode()).set(DubbingTaskDO::getErrorMsg, truncate(e.getMsg())).set(DubbingTaskDO::getLeaseExpiresAt, null));
             return true;
         }
         Map<String, Object> body = new LinkedHashMap<>();
@@ -342,14 +317,12 @@ public class DubbingService {
         body.put("callback_url", dubbingProperties.getCallbackUrl() + "/internal/dubbing/event?token=" + task.getCallbackToken());
         URI uri = URI.create("http://" + inst.getHost() + ":" + inst.getPort() + "/v1/dubbing/task/dispatch");
         try {
-            engineSubmit.post().uri(uri)
-                    .headers(h -> {   // 和注册 / 心跳同一条鉴权规则:engine 配了口令就带上
-                        String token = dubbingProperties.getInternalToken();
-                        if (token != null && !token.isBlank()) {
-                            h.set("X-Internal-Token", token);
-                        }
-                    })
-                    .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toBodilessEntity();
+            engineDispatch.post().uri(uri).headers(h -> {   // 和注册 / 心跳同一条鉴权规则:engine 配了口令就带上
+                String token = dubbingProperties.getInternalToken();
+                if (token != null && !token.isBlank()) {
+                    h.set("X-Internal-Token", token);
+                }
+            }).contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toBodilessEntity();
             return true;
         } catch (RestClientResponseException e) {
             if (e.getStatusCode().value() == 503) {
@@ -381,26 +354,21 @@ public class DubbingService {
             case "video", "srt" -> kind;
             default -> "audio";
         };
-        engineAsset.get()
-                .uri(URL_DUB_TASK_GET + task.getEngineTaskId() + "/asset?kind=" + safeKind)
-                .headers(h -> {
-                    if (range != null && !range.isBlank()) {
-                        h.set("Range", range);
-                    }
-                })
-                .exchange((req, ersp) -> {
-                    resp.setStatus(ersp.getStatusCode().value());
-                    resp.setContentType(Objects.requireNonNullElse(
-                                    ersp.getHeaders().getContentType(), MediaType.parseMediaType("application/octet-stream"))
-                            .toString());
-                    passHeader(resp, "Content-Range", ersp.getHeaders().getFirst("Content-Range"));
-                    passHeader(resp, "Content-Length", ersp.getHeaders().getFirst("Content-Length"));
-                    resp.setHeader("Accept-Ranges", "bytes");
-                    try (InputStream in = ersp.getBody()) {
-                        in.transferTo(resp.getOutputStream());
-                    }
-                    return null;
-                });
+        engineAsset.get().uri(URL_DUB_TASK_GET + task.getEngineTaskId() + "/asset?kind=" + safeKind).headers(h -> {
+            if (range != null && !range.isBlank()) {
+                h.set("Range", range);
+            }
+        }).exchange((req, ersp) -> {
+            resp.setStatus(ersp.getStatusCode().value());
+            resp.setContentType(Objects.requireNonNullElse(ersp.getHeaders().getContentType(), MediaType.parseMediaType("application/octet-stream")).toString());
+            passHeader(resp, "Content-Range", ersp.getHeaders().getFirst("Content-Range"));
+            passHeader(resp, "Content-Length", ersp.getHeaders().getFirst("Content-Length"));
+            resp.setHeader("Accept-Ranges", "bytes");
+            try (InputStream in = ersp.getBody()) {
+                in.transferTo(resp.getOutputStream());
+            }
+            return null;
+        });
     }
 
     /**
@@ -432,16 +400,9 @@ public class DubbingService {
             throw new AurisException(AIErrorCode.TASK_NOT_FOUND);   // form mismatch, 404 without leaking existence
         }
         String key = "dubbing/" + task.getEngineTaskId() + "/" + name;
-        var presigned = s3Presigner.presignGetObject(GetObjectPresignRequest.builder()
-                .signatureDuration(storageProperties.getPresignExpire())
-                .getObjectRequest(GetObjectRequest.builder()
-                        .bucket(storageProperties.getBucket())
-                        .key(key)
-                        .build())
-                .build());
+        var presigned = s3Presigner.presignGetObject(GetObjectPresignRequest.builder().signatureDuration(storageProperties.getPresignExpire()).getObjectRequest(GetObjectRequest.builder().bucket(storageProperties.getBucket()).key(key).build()).build());
         log.info("signAsset presigned: {}", presigned);
-        return new AssetUrlResp(presigned.url().toString(),
-                storageProperties.getPresignExpire().toSeconds());
+        return new AssetUrlResp(presigned.url().toString(), storageProperties.getPresignExpire().toSeconds());
     }
 
     private static DubbingKind guessKind(String url) {
@@ -461,9 +422,7 @@ public class DubbingService {
     }
 
     private DubbingTaskDO findByUserIdAndId(Long userId, Long id) {
-        return mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery()
-                .eq(DubbingTaskDO::getUserId, userId)
-                .eq(DubbingTaskDO::getId, id));
+        return mapper.selectOne(Wrappers.<DubbingTaskDO>lambdaQuery().eq(DubbingTaskDO::getUserId, userId).eq(DubbingTaskDO::getId, id));
     }
 
     private static String truncate(String s) {

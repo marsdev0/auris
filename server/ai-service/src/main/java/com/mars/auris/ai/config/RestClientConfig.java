@@ -24,6 +24,16 @@ public class RestClientConfig {
     private EngineProperties properties;
 
     @Bean
+    @Qualifier("engineDispatch")
+    public RestClient engineDispatchRestClient(RestClient.Builder builder) {
+        return builder
+                .baseUrl(properties.getBaseUrl())
+                .requestFactory(httpComponents(Duration.ofSeconds(3), Duration.ofSeconds(10)))
+                .build();
+    }
+
+
+    @Bean
     @Qualifier("engineSubmit")
     public RestClient engineSubmitRestClient(RestClient.Builder builder) {
         return builder

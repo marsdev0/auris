@@ -71,6 +71,10 @@ public class InstanceRegistry {
         return mapper.decSlots(instanceId) == 1;   // false = 刚被别人填满(乐观扣槽,引擎的 503 是最终权威)
     }
 
+    public void incSlots(String instanceId) {
+        mapper.incSlots(instanceId);
+    }
+
     public EngineInstanceDO find(String instanceId) {
         return mapper.selectById(instanceId);
     }
